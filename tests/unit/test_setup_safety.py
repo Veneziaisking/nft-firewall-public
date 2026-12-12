@@ -596,9 +596,9 @@ def test_reconfigure_defaults_preserve_installed_config_from_temp_checkout(monke
         "[network]\n"
         "phy_if = enp88s0\n"
         "vpn_interface = wg0\n"
-        "lan_net = 192.168.50.0/24\n"
-        "vpn_server_ip = 185.236.203.98\n"
-        "vpn_server_port = 9930\n"
+        "lan_net = 192.0.2.0/24\n"
+        "vpn_server_ip = 198.51.100.10\n"
+        "vpn_server_port = 51820\n"
         "ssh_port = 58473\n"
         "lan_full_access = false\n"
         "lan_allow_ports = 58473, 80, 443, 32400, 8096\n"
@@ -1094,3 +1094,48 @@ def test_copytree_replace_copies_to_fresh_install_path(tmp_path):
     setup._copytree_replace(src, dst, "src/")
 
     assert (dst / "main.py").read_text() == "print('fresh install')\n"
+
+
+def _stage_paths(monkeypatch, tmp_path):
+    import setup
+
+    checkout = tmp_path / "checkout" / "config"
+    checkout.mkdir(parents=True)
+    install_dir = tmp_path / "opt" / "nft-firewall"
+    (install_dir / "config").mkdir(parents=True)
+    monkeypatch.setattr(setup, "_CONF_DIR", checkout)
+    monkeypatch.setattr(setup, "_CONF_FILE", checkout / "firewall.ini")
+    monkeypatch.setattr(setup, "INSTALL_DIR", install_dir)
+    for name in ("_ok", "_info", "_warn", "_header"):
+        monkeypatch.setattr(setup, name, lambda *a, **kw: None)
+    return setup, checkout / "firewall.ini", install_dir / "config" / "firewall.ini"
+
+
+def test_reinstall_stages_installed_config_instead_of_running_wizard(monkeypatch, tmp_path):
+    setup, staged, installed = _stage_paths(monkeypatch, tmp_path)
+    installed.write_text("[keybase]\nteam = example_team\n")
+    monkeypatch.setattr(setup, "_ask", lambda *a, **kw: pytest.fail("wizard must not run"))
+
+    setup.step0_configure()
+
+    assert staged.read_text() == installed.read_text()
+
+
+def test_staged_config_is_removed_after_install(monkeypatch, tmp_path):
+    setup, staged, installed = _stage_paths(monkeypatch, tmp_path)
+    staged.write_text("[keybase]\nteam = example_team\n")
+    installed.write_text("[keybase]\nteam = example_team\n")
+
+    setup._remove_staged_config()
+
+    assert not staged.exists()
+    assert installed.exists()
+
+
+def test_staged_config_kept_when_nothing_installed(monkeypatch, tmp_path):
+    setup, staged, _installed = _stage_paths(monkeypatch, tmp_path)
+    staged.write_text("[keybase]\nteam = example_team\n")
+
+    setup._remove_staged_config()
+
+    assert staged.exists()

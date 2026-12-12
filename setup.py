@@ -329,6 +329,11 @@ def _migrate_legacy_system_user() -> None:
 
 _CONF_DIR  = Path(__file__).resolve().parent / "config"
 _CONF_FILE = _CONF_DIR / "firewall.ini"
+# The live config. The repo copy (_CONF_FILE) is only a staging file during
+# install and is removed afterwards, so personal settings (Keybase team/user,
+# LAN, VPN endpoint) never linger in the source checkout.
+def _installed_conf_file() -> Path:
+    return INSTALL_DIR / "config" / "firewall.ini"
 
 
 def _ask(label: str, default: str = "", hint: str = "") -> str:
@@ -476,6 +481,14 @@ def step0_configure(reconfigure: bool = False) -> None:
 
     if _CONF_FILE.exists() and not reconfigure:
         _ok(f"firewall.ini already exists — skipping  (use --reconfigure to redo)")
+        return
+
+    if (not reconfigure and _installed_conf_file().exists()
+            and not _same_path(_CONF_FILE, _installed_conf_file())):
+        # Re-install: stage the live config so later steps can read it.
+        _CONF_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(_installed_conf_file(), _CONF_FILE)
+        _ok(f"Using installed config {_installed_conf_file()} — skipping  (use --reconfigure to redo)")
         return
 
     print("  Detected values are shown in \033[90m[brackets]\033[0m. "
@@ -1451,14 +1464,16 @@ def step7_activate_vpn() -> None:
                     ip = socket.gethostbyname(host)
                     _ok(f"Resolved to {ip}")
                     
-                    # 1. Update firewall.ini
+                    # 1. Update the installed firewall.ini (code was already
+                    #    copied in step 2, so the staged repo copy is too late).
+                    conf = _installed_conf_file() if _installed_conf_file().exists() else _CONF_FILE
                     cp = configparser.ConfigParser()
-                    cp.read(str(_CONF_FILE))
+                    cp.read(str(conf))
                     if cp.has_section("network"):
                         cp.set("network", "vpn_server_ip", ip)
-                        with _CONF_FILE.open("w") as f:
+                        with conf.open("w") as f:
                             cp.write(f)
-                        _ok("Updated firewall.ini with resolved IP")
+                        _ok(f"Updated {conf} with resolved IP")
 
                 except Exception as e:
                     _warn(f"Could not resolve {host}: {e}. VPN may fail to start.")
@@ -1482,6 +1497,23 @@ def step7_activate_vpn() -> None:
 
 # ── Sub-commands ──────────────────────────────────────────────────────────────
 
+def _remove_staged_config() -> None:
+    """Delete the repo's staged firewall.ini once the live copy is installed.
+
+    Keeps Keybase/LAN/VPN settings out of the source checkout. Never touches
+    the file when the checkout *is* the install dir or nothing was installed.
+    """
+    if _same_path(_CONF_FILE, _installed_conf_file()):
+        return
+    if not (_CONF_FILE.exists() and _installed_conf_file().exists()):
+        return
+    try:
+        _CONF_FILE.unlink()
+        _ok(f"Removed staged {_CONF_FILE} — live config is {_installed_conf_file()}")
+    except OSError as exc:
+        _warn(f"Could not remove staged {_CONF_FILE}: {exc}")
+
+
 def cmd_install(reconfigure: bool = False) -> None:
     step0_0_validate_prerequisites()
     step0_configure(reconfigure=reconfigure)
@@ -1493,6 +1525,7 @@ def cmd_install(reconfigure: bool = False) -> None:
     step5_deploy_services()
     step6_reload_and_restart()
     step7_activate_vpn()
+    _remove_staged_config()
 
     print()
     print("\033[32m\033[1m  Install complete.\033[0m")

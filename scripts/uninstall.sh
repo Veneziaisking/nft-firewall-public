@@ -8,7 +8,7 @@
 # Preserved (intentionally):
 #   - System packages (nftables, wireguard, docker, keybase, etc.)
 #   - /etc/wireguard/*.conf (your VPN keys live here)
-#   - The user running sudo (n100, nuc, etc.)
+#   - The user running sudo (your normal login user)
 #   - Keybase package and local account data unless --with-keybase is used
 #
 # Removed:

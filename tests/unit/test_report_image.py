@@ -88,7 +88,7 @@ def test_system_stats_use_clean_disk_label():
 def test_port_rows_treat_bare_scope_as_scope():
     parsed = report_image._parse_report("\n".join([
         "🐳 *Docker*",
-        "  🛰️ `56543/tcp`  VPN",
+        "  🛰️ `9999/tcp`  VPN",
         "  🌍 `8080/tcp`  public",
     ]))
 

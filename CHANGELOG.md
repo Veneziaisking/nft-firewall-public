@@ -1,18 +1,17 @@
 # Changelog
 
-## Unreleased
+All notable changes to this fork are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/).
+
+> Note: upstream's `v2.0.0` / `v2.0.1` tags live on a separate `v2` branch
+> and are not part of this fork's `main`. This fork continues from `v1.0.0`.
+
+## [Unreleased]
+
+## [1.1.0] - 2026-12-12
 
 ### Security
-
-- Hardened geowhitelist lockdown mode. `geowhitelist_ips` no longer creates a
-  blanket physical-interface accept rule. It now allows only explicit TCP
-  services from whitelisted sources: SSH and configured web ingress on 80/443.
-- Preserved default-drop behavior for all other non-LAN physical-interface
-  traffic in lockdown mode.
-- Added persisted ruleset checksum verification for watchdog-managed
-  auto-repair. `watchdog-markers.json` now records the SHA-256 of
-  `/etc/nftables.conf` after successful apply; a mismatch degrades health and
-  prevents auto-repair from loading a drifted persisted ruleset.
 
 - The installer no longer leaves personal settings in the source checkout.
   Re-installs stage the live `/opt/nft-firewall/config/firewall.ini`, and the
@@ -33,6 +32,47 @@
   then offline, then unknown.
 - Default port labels: VPN `32400` is labelled "Plex", and the configured
   `ssh_port` is labelled "SSH" when it is opened in `extra_ports`.
+
+### Fixed
+
+- Fixed Keybase messages arriving as one long line. The
+  `nft-keybase-notify` wrapper used `sudo -iu`, whose login shell turns every
+  newline into a line continuation; it now uses `sudo -u` with an explicit
+  HOME/XDG/DBUS environment.
+- Report image fixes: unlabelled ports show their real scope instead of
+  "Unknown" (and no longer show the scope as the service name), each scope
+  has its own colour, the scope dot is green/red for online/offline with the
+  text in the normal colour, the weekly auto-block counts get their own
+  panel, failing items (MISSING/ERROR/🔴) get red dots, a long DEGRADED
+  reason stays inside the header, and empty space at the bottom is trimmed.
+- The installer's VPN hostname resolution (step 7) now writes the resolved IP
+  to the installed config; it used to update the checkout copy after it had
+  already been installed.
+- Port Manager prompt shows `[0-6]` when no torrent port is configured
+  instead of always `[0-7]`.
+
+### Tests
+
+- Isolated the doctor tests from the host's real file ownership (the
+  privilege-boundary check is stubbed) and the setup step 3 tests from the
+  real `/var/lib`, `/var/log` and `/etc` runtime dirs.
+- Added tests for port online/offline status and ordering, report image
+  scope parsing, weekly/daily title, red status dots, installer config
+  staging and cleanup, and the Keybase wrapper not using `sudo -i`.
+
+## [1.0.0] - 2026-07-07
+
+### Security
+
+- Hardened geowhitelist lockdown mode. `geowhitelist_ips` no longer creates a
+  blanket physical-interface accept rule. It now allows only explicit TCP
+  services from whitelisted sources: SSH and configured web ingress on 80/443.
+- Preserved default-drop behavior for all other non-LAN physical-interface
+  traffic in lockdown mode.
+- Added persisted ruleset checksum verification for watchdog-managed
+  auto-repair. `watchdog-markers.json` now records the SHA-256 of
+  `/etc/nftables.conf` after successful apply; a mismatch degrades health and
+  prevents auto-repair from loading a drifted persisted ruleset.
 
 ### Fixed
 
@@ -58,22 +98,12 @@
 - Optional Cosmos integration now simulates the generated nftables ruleset
   before any automatic apply. If required runtime interfaces such as `wg0` are
   missing, it reports the validation failure and skips automatic apply.
-
-- Fixed Keybase messages arriving as one long line. The
-  `nft-keybase-notify` wrapper used `sudo -iu`, whose login shell turns every
-  newline into a line continuation; it now uses `sudo -u` with an explicit
-  HOME/XDG/DBUS environment.
-- Report image fixes: unlabelled ports show their real scope instead of
-  "Unknown" (and no longer show the scope as the service name), each scope
-  has its own colour, the scope dot is green/red for online/offline with the
-  text in the normal colour, the weekly auto-block counts get their own
-  panel, failing items (MISSING/ERROR/🔴) get red dots, a long DEGRADED
-  reason stays inside the header, and empty space at the bottom is trimmed.
-- The installer's VPN hostname resolution (step 7) now writes the resolved IP
-  to the installed config; it used to update the checkout copy after it had
-  already been installed.
-- Port Manager prompt shows `[0-6]` when no torrent port is configured
-  instead of always `[0-7]`.
+- Keybase wrapper pins its runtime dir after the inner sudo; listener
+  `whoami` goes through the wrapper; identity check and channel provisioning
+  are cached.
+- SSH alert follows journald when `auth.log` is absent and matches
+  `sshd-session`.
+- Atomic config writes preserve file ownership.
 
 ### Added
 
@@ -103,6 +133,18 @@
 - Added clean-host safety tests for the public bootstrap URL, local install
   entrypoint preservation, Debian 13 package list, and simulate-before-apply
   behavior.
+- Web UI: threat overview panel, response caching, responsive phone/tablet
+  layout, large-monitor scaling, command-deck redesign, btop-style live
+  monitoring, drops-per-minute graph, disk I/O card and uptime.
+- `fw-docker` shim.
+- Strict trusted-only 80/443 with timeout-based `!allow`, and a `!access`
+  command listing who has 80/443 access and the time left.
+- Lockdown geo-gating extended to the VPN interface.
+- `fw doctor` continuous privilege-escalation boundary check.
+
+### Removed
+
+- Legacy `cosmos_tcp` / `cosmos_udp` exposure paths.
 
 ### Tests
 
@@ -126,17 +168,15 @@
   standalone service install, DNS preservation, no Cosmos iptables mutation,
   safe skip when `wg0` is missing, and successful ruleset apply with a dummy
   `wg0` interface.
-- Isolated the doctor tests from the host's real file ownership (the
-  privilege-boundary check is stubbed) and the setup step 3 tests from the
-  real `/var/lib`, `/var/log` and `/etc` runtime dirs.
-- Added tests for port online/offline status and ordering, report image
-  scope parsing, weekly/daily title, red status dots, installer config
-  staging and cleanup, and the Keybase wrapper not using `sudo -i`.
 
 ### Operational Notes
 
 - Public export excludes live config, runtime state, generated rulesets,
   backup artifacts, logs, and host-local history.
 - Current local `make check`: passing.
-- Current unit collection: `289` tests.
+- Current unit collection: `251` tests.
 - Core coverage target remains 80% for `src/core`.
+
+[Unreleased]: https://github.com/Veneziaisking/nft-firewall-public/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/Veneziaisking/nft-firewall-public/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/Veneziaisking/nft-firewall-public/releases/tag/v1.0.0

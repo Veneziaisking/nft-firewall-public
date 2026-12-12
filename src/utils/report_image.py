@@ -447,7 +447,7 @@ def _draw_docker_panel(
         else:
             scope_color = chip_text
         draw.ellipse((table_x + table_w - 146, row_y + 13, table_x + table_w - 118, row_y + 41), fill=scope_color)
-        draw.text((table_x + table_w - 108, row_y + 10), row.scope, font=body_font, fill=scope_color)
+        draw.text((table_x + table_w - 108, row_y + 10), row.scope, font=body_font, fill=palette["text"])
         row_y += row_h
 
     runtime_y = y2 - 82

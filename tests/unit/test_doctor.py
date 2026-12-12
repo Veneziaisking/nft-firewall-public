@@ -45,6 +45,13 @@ def _patch_doctor_common(monkeypatch, ruleset=None):
         lambda _cfg, exposed_ports=None: default_ruleset,
     )
     monkeypatch.setattr(core.state, "load_persistent_sets", lambda: {})
+    # The privilege-boundary check inspects real file ownership; a developer
+    # checkout is user-owned, so keep it out of these unrelated doctor tests.
+    monkeypatch.setattr(
+        main,
+        "_check_privilege_boundary",
+        lambda: ("ok", "stubbed in tests"),
+    )
 
     def fake_run(cmd, **_kwargs):
         if cmd == ["nft", "list", "ruleset"] or cmd[-2:] == ["list", "ruleset"]:

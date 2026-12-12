@@ -670,6 +670,9 @@ def test_install_dir_is_root_owned_not_fw_admin(monkeypatch):
         def chmod(self, *a, **kw): pass
     monkeypatch.setattr(setup, "FIREWALL_DIRS", tuple(_Stub(p) for p in setup.FIREWALL_DIRS))
     monkeypatch.setattr(setup, "COSMOS_COMPOSE_DIR", _Stub(setup.COSMOS_COMPOSE_DIR))
+    # step3 also chmods the runtime dirs directly — never touch the real host.
+    for _name in ("LIB_DIR", "LOG_DIR", "ETC_DIR"):
+        monkeypatch.setattr(setup, _name, _Stub(getattr(setup, _name)))
 
     setup.step3_scaffold_dirs()
 
@@ -1047,6 +1050,9 @@ def test_state_dirs_remain_fw_admin_owned(monkeypatch):
         def chmod(self, *a, **kw): pass
     monkeypatch.setattr(setup, "FIREWALL_DIRS", tuple(_Stub(p) for p in setup.FIREWALL_DIRS))
     monkeypatch.setattr(setup, "COSMOS_COMPOSE_DIR", _Stub(setup.COSMOS_COMPOSE_DIR))
+    # step3 also chmods the runtime dirs directly — never touch the real host.
+    for _name in ("LIB_DIR", "LOG_DIR", "ETC_DIR"):
+        monkeypatch.setattr(setup, _name, _Stub(getattr(setup, _name)))
 
     setup.step3_scaffold_dirs()
 

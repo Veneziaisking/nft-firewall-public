@@ -9,6 +9,27 @@ All notable changes to this fork are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- Merged upstream `v2.0.1` control-plane hardening on top of 1.1.0:
+  - Every daemon runs as its own system user (`nft-listener`,
+    `nft-watchdog`, `nft-reporter`, ...) instead of a shared `fw-admin`.
+  - Per-service sudo grants to narrow wrappers only; daemons no longer get
+    the whole `/usr/local/bin/fw` CLI as root. Human admins keep `sudo fw`
+    through their normal sudo rights.
+  - systemd units are sandboxed (`PrivateTmp`, `ProtectKernelModules`,
+    `UMask=0077`, ...).
+  - Transactional safe-apply and dynamic set updates with root-controlled
+    locks; threat feed fails closed; durable rollback artifacts.
+  - New `threatfeed_ips` and `geo_blocked_ips` drop sets.
+  - The report image is rendered in a private runtime dir and handed to the
+    Keybase user via ACLs.
+
+### Removed
+
+- `nft-threat-update.service` / `.timer` (the threat feed runs through
+  `nft-firewall-threatfeed.service`).
+
 ## [1.1.0] - 2026-12-12
 
 ### Security

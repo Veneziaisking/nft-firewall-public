@@ -5,7 +5,20 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=fw-admin
+User=nft-knockd
+SupplementaryGroups=fw-admin
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_AUDIT_WRITE
+UMask=0077
+PrivateTmp=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
 WorkingDirectory=/opt/nft-firewall
 ExecStart=/usr/bin/python3 /opt/nft-firewall/src/main.py knockd daemon
 Restart=always

@@ -18,7 +18,6 @@ Public API
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 import urllib.request
@@ -32,25 +31,21 @@ _CACHE_DIR    = Path("/var/lib/nft-firewall/geoip-cache")
 # ── Internal state management ─────────────────────────────────────────────────
 
 def _load_state() -> Dict[str, List[str]]:
-    """Read the geoblock state file from disk."""
+    """Read integrated ownership, falling back to the legacy state file."""
+    try:
+        from core.state import get_geoblock_owners
+
+        integrated = get_geoblock_owners()
+        if integrated:
+            return integrated
+    except Exception:
+        pass
     if not _STATE_FILE.exists():
         return {}
     try:
         return json.loads(_STATE_FILE.read_text())
     except Exception:
         return {}
-
-
-def _save_state(state: Dict[str, List[str]]) -> None:
-    """Write the geoblock state file atomically."""
-    _STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _STATE_FILE.with_suffix(".tmp")
-    try:
-        tmp.write_text(json.dumps(state, indent=2))
-        os.replace(tmp, _STATE_FILE)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-
 
 # ── Network helpers ───────────────────────────────────────────────────────────
 
@@ -100,7 +95,7 @@ def _apply_block_guard(cidr: str) -> bool:
 def block_country(cc: str, force: bool = False) -> "tuple[int, int]":
     """Download and block all CIDRs for country *cc* using optimized aggregation."""
     import ipaddress
-    from core.state import set_add_bulk, SET_BLOCKED
+    from core import state as firewall_state
     from utils.validation import get_connection_info
 
     cc = cc.upper()
@@ -119,9 +114,6 @@ def block_country(cc: str, force: bool = False) -> "tuple[int, int]":
         print(f"  \033[31m!\033[0m No CIDRs fetched for {cc} (network or cache failure)")
         return (0, 0)
 
-    state = _load_state()
-    existing = set(state.get(cc, []))
-
     # ── AGGREGATION PASS ──────────────────────────────────────────────────────
     # Many countries have thousands of small /24 ranges that are contiguous.
     # collapsing them into supernets (e.g. /16) makes the kernel MUCH faster.
@@ -134,56 +126,58 @@ def block_country(cc: str, force: bool = False) -> "tuple[int, int]":
     except Exception as e:
         print(f"  \033[33m!\033[0m Aggregation failed (using raw ranges): {e}")
 
-    to_add = []
-    skipped_count = 0
+    with firewall_state.firewall_transaction_lock():
+        state = _load_state()
+        existing = set(state.get(cc, []))
+        live = set(
+            firewall_state.set_list(
+                firewall_state.SET_GEO_BLOCKED, persistent_fallback=False
+            )
+        )
+        to_add = []
+        skipped_count = 0
 
-    print(f"  \033[34m→\033[0m Filtering against existing blocks...")
-    for cidr in cidrs:
-        if cidr in existing:
-            skipped_count += 1
-            continue
-        if not _apply_block_guard(cidr):
-            skipped_count += 1
-            continue
-        to_add.append(cidr)
+        print(f"  \033[34m→\033[0m Filtering against existing blocks...")
+        for cidr in cidrs:
+            if (cidr in existing and cidr in live) or not _apply_block_guard(cidr):
+                skipped_count += 1
+                continue
+            to_add.append(cidr)
 
-    if not to_add:
-        print(f"  \033[32m✓\033[0m {cc} is already up to date.")
-        return (0, skipped_count)
+        if not to_add:
+            print(f"  \033[32m✓\033[0m {cc} is already up to date.")
+            return (0, skipped_count)
 
-    print(f"  \033[34m→\033[0m Syncing {len(to_add)} elements to live firewall...")
-    blocked_count = set_add_bulk(SET_BLOCKED, to_add)
-    
-    if blocked_count > 0:
-        state[cc] = sorted(existing | set(to_add[:blocked_count]))
-        _save_state(state)
-        print(f"  \033[32m✓\033[0m {cc}: {blocked_count} blocked, {skipped_count} skipped")
-    else:
-        print(f"  \033[31m!\033[0m Failed to block {cc} (nft error)")
+        print(f"  \033[34m→\033[0m Syncing {len(to_add)} elements to live firewall...")
+        blocked_count = firewall_state.geoblock_add(cc, to_add)
+
+        if blocked_count > 0:
+            print(f"  \033[32m✓\033[0m {cc}: {blocked_count} blocked, {skipped_count} skipped")
+        else:
+            print(f"  \033[31m!\033[0m Failed to block {cc} (nft error)")
 
     return (blocked_count, skipped_count)
 
 
 def unblock_country(cc: str) -> int:
     """Remove all CIDRs previously blocked for country *cc*."""
-    from core.state import set_del_bulk, SET_BLOCKED
+    from core import state as firewall_state
 
     cc = cc.upper()
-    state = _load_state()
-    if cc not in state:
-        print(f"  \033[33m!\033[0m {cc} is not in the geo-block list.")
-        return 0
+    with firewall_state.firewall_transaction_lock():
+        state = _load_state()
+        if cc not in state:
+            print(f"  \033[33m!\033[0m {cc} is not in the geo-block list.")
+            return 0
 
-    to_remove = state[cc]
-    print(f"  \033[34m→\033[0m Removing {len(to_remove)} elements from firewall...")
-    removed = set_del_bulk(SET_BLOCKED, to_remove)
+        to_remove = state[cc]
+        print(f"  \033[34m→\033[0m Removing {len(to_remove)} elements from firewall...")
+        removed = firewall_state.geoblock_remove(cc, to_remove)
 
-    if removed > 0:
-        del state[cc]
-        _save_state(state)
-        print(f"  \033[32m✓\033[0m {cc}: {removed} unblocked")
-    else:
-        print(f"  \033[31m!\033[0m Failed to unblock {cc} (nft error)")
+        if removed > 0:
+            print(f"  \033[32m✓\033[0m {cc}: {removed} unblocked")
+        else:
+            print(f"  \033[31m!\033[0m Failed to unblock {cc} (nft error)")
         
     return removed
 
@@ -213,16 +207,11 @@ def whitelist_country(cc: str) -> "tuple[int, int]":
 
 def clear_geowhitelist() -> None:
     """Disable Lockdown Mode by clearing the whitelist set."""
-    from core.state import set_del_bulk, SET_WHITELIST, load_persistent_sets, save_persistent_sets
-    import subprocess
+    from core.state import set_flush, SET_WHITELIST
 
     print(f"  \033[34m→\033[0m Disabling Lockdown Mode...")
-    subprocess.run(["nft", "flush", "set", "ip", "firewall", SET_WHITELIST], capture_output=True)
-    
-    sets = load_persistent_sets()
-    if SET_WHITELIST in sets:
-        sets[SET_WHITELIST] = []
-        save_persistent_sets(sets)
+    if not set_flush(SET_WHITELIST):
+        raise RuntimeError("Failed to clear geowhitelist set")
     print(f"  \033[32m✓\033[0m Lockdown Mode disabled.")
 
 
@@ -261,20 +250,17 @@ def get_total_cidr_count() -> int:
 
 def reblock_from_config(blocked_countries: List[str]) -> None:
     """Re-apply geo-blocks for countries listed in config."""
-    state = _load_state()
     for cc in blocked_countries:
         cc = cc.upper()
-        if cc in state:
-            continue
         print(f"[geoblock] re-blocking {cc} from config...")
         block_country(cc)
 
 
 def geotest() -> None:
-    """Check membership of probe IPs in the nftables blocked_ips set."""
+    """Check membership of probe IPs in the geoblock producer set."""
     import ipaddress
     import subprocess
-    from core.state import SET_BLOCKED
+    from core.state import SET_GEO_BLOCKED
 
     state = _load_state()
     if not state:
@@ -297,7 +283,7 @@ def geotest() -> None:
             probe_ip = cidrs[0].split('/')[0]
 
         # Check element in set
-        cmd = ["nft", "get", "element", "ip", "firewall", SET_BLOCKED, "{", probe_ip, "}"]
+        cmd = ["nft", "get", "element", "ip", "firewall", SET_GEO_BLOCKED, "{", probe_ip, "}"]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         
         if proc.returncode == 0:

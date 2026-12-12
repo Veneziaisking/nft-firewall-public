@@ -5,7 +5,18 @@ Wants=network-online.target fail2ban.service
 
 [Service]
 Type=simple
-User=fw-admin
+User=nft-ssh-alert
+SupplementaryGroups=fw-admin adm
+UMask=0077
+PrivateTmp=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
 WorkingDirectory=/opt/nft-firewall
 ExecStart=/usr/bin/python3 /opt/nft-firewall/src/main.py ssh-alert daemon
 Restart=always

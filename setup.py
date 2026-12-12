@@ -16,12 +16,11 @@ The installer is idempotent: running 'install' twice is safe.
 
 Security model
 --------------
-All daemons run as the 'fw-admin' system user (no login shell, no home
-directory).  Privileged operations (nft, wg-quick, ip, conntrack, systemctl
-for the VPN unit) are delegated through a minimal /etc/sudoers.d/nft-firewall
-entry that grants exactly those commands — nothing more.  The personal user
-account that owns Keybase is granted a single sudo permit so that fw-admin
-can send chat notifications without holding the Keybase session itself.
+Each daemon runs under a distinct no-login service identity. Privileged
+operations (nft, wg-quick, ip, conntrack, systemctl for the VPN unit) are
+delegated through caller-aware wrappers and per-service sudo rules. Keybase
+notifications use a chat-only root wrapper that hands work to the configured
+personal Keybase session without sharing that account with the daemons.
 """
 
 from __future__ import annotations
@@ -34,6 +33,7 @@ import os
 import pwd
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -55,6 +55,19 @@ def _detect_admin_user() -> str:
     return "admin"
 
 SYSTEM_USER        = "fw-admin"
+REPORT_GROUP       = "nft-report"
+REPORT_USER        = "nft-reporter"
+SERVICE_USERS      = {
+    "watchdog": "nft-watchdog",
+    "listener": "nft-listener",
+    "ssh-alert": "nft-ssh-alert",
+    "webui": "nft-webui",
+    "metrics": "nft-metrics",
+    "report": REPORT_USER,
+    "doctor": "nft-doctor",
+    "threatfeed": "nft-threatfeed",
+    "knockd": "nft-knockd",
+}
 LEGACY_SYSTEM_USER = "nft-firewall"
 ADMIN_USER         = _detect_admin_user()
 MEDIA_USER         = "media"
@@ -64,7 +77,9 @@ INSTALL_DIR        = Path("/opt/nft-firewall")
 LOG_DIR            = Path("/var/log/nft-firewall")
 LIB_DIR            = Path("/var/lib/nft-firewall")
 ETC_DIR            = Path("/etc/nft-firewall")
+LOCK_DIR           = Path("/var/lib/nft-firewall-locks")
 SYSTEM_HOME        = LIB_DIR
+SERVICE_HOME_ROOT  = Path("/var/empty/nft-firewall")
 MEDIA_HOME         = Path("/home/media")
 BACKUP_HOME        = Path("/home/backup")
 DEPLOY_HOME        = Path("/home/deploy")
@@ -84,7 +99,8 @@ FIREWALL_DIRS      = (INSTALL_DIR, LIB_DIR, LOG_DIR, ETC_DIR)
 # Long-running daemons (restarted on every install)
 ACTIVE_SERVICES = ["nft-watchdog", "nft-listener", "nft-ssh-alert"]
 # Timer-driven units (enabled; systemd fires them on schedule)
-TIMERS          = ["nft-daily-report"]
+CORE_TIMERS     = ["nft-firewall-doctor", "nft-firewall-threatfeed", "nft-metrics"]
+KEYBASE_TIMERS  = ["nft-daily-report"]
 
 
 # ── Output helpers ────────────────────────────────────────────────────────────
@@ -132,6 +148,34 @@ def _copy_file_replace(src: Path, dst: Path, label: str) -> None:
     shutil.copy2(src, dst)
 
 
+def _install_config_tree(src: Path, dst: Path) -> None:
+    """Install public config files without deleting a private live firewall.ini."""
+    live_ini = dst / "firewall.ini"
+    preserve = None
+    if live_ini.exists() and not (src / "firewall.ini").exists():
+        info = live_ini.stat(follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            _die(f"Unsafe installed firewall.ini: {live_ini}")
+        preserve = (live_ini.read_bytes(), info)
+
+    _copytree_replace(src, dst, "config/")
+
+    if preserve is not None:
+        content, info = preserve
+        fd = os.open(
+            live_ini,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+            stat.S_IMODE(info.st_mode),
+        )
+        try:
+            os.write(fd, content)
+            os.fsync(fd)
+            os.fchown(fd, info.st_uid, info.st_gid)
+            os.fchmod(fd, stat.S_IMODE(info.st_mode))
+        finally:
+            os.close(fd)
+
+
 def _debug_log(msg: str) -> None:
     """Write a timestamped message to the debug log."""
     import datetime
@@ -156,6 +200,7 @@ REQUIRED_INSTALL_COMMANDS = (
     ("visudo", "sudo"),
     ("ip", "iproute2"),
     ("python3", "python3"),
+    ("setfacl", "acl"),
 )
 
 
@@ -206,6 +251,15 @@ def _ensure_group(name: str) -> None:
     _ok(f"Created group '{name}'")
 
 
+def _set_authoritative_fd_owner(fd: int) -> None:
+    """Make an already-open control-plane file root:fw-admin without a path race."""
+    try:
+        gid = pwd.getpwnam(SYSTEM_USER).pw_gid
+    except KeyError:
+        _die(f"Required system user does not exist: {SYSTEM_USER}")
+    os.fchown(fd, 0, gid)
+
+
 def _user_in_group(user: str, group: str) -> bool:
     try:
         return user in grp.getgrnam(group).gr_mem
@@ -246,6 +300,35 @@ def _remove_supplementary_group(user: str, group: str) -> None:
         _ok(f"Removed '{user}' from group '{group}'")
     else:
         _warn(f"Could not remove '{user}' from group '{group}': {r.stderr.strip()}")
+
+
+def _reconcile_report_group(keybase_user: str) -> None:
+    """Restrict report-image access to the service and current Keybase user."""
+    _ensure_group(REPORT_GROUP)
+    desired = {REPORT_USER}
+    if keybase_user:
+        desired.add(keybase_user)
+
+    members = ",".join(sorted(desired))
+    result = _run(
+        ["gpasswd", "--members", members, REPORT_GROUP],
+        check=False,
+    )
+    if result.returncode != 0:
+        _die(
+            f"Could not reconcile '{REPORT_GROUP}' membership: "
+            f"{result.stderr.strip()}"
+        )
+
+    try:
+        actual = set(grp.getgrnam(REPORT_GROUP).gr_mem)
+    except KeyError:
+        _die(f"Report group '{REPORT_GROUP}' disappeared after reconciliation")
+    if actual != desired:
+        _die(
+            f"Report group verification failed: expected {sorted(desired)}, "
+            f"found {sorted(actual)}"
+        )
 
 
 def _ensure_user(name: str, *, system: bool, home: Optional[Path], shell: str) -> None:
@@ -641,16 +724,27 @@ def step1_create_system_user() -> None:
 
     _migrate_legacy_system_user()
     _ensure_user(SYSTEM_USER, system=True, home=SYSTEM_HOME, shell="/bin/false")
+    for service_user in SERVICE_USERS.values():
+        _ensure_user(
+            service_user,
+            system=True,
+            home=SERVICE_HOME_ROOT / service_user,
+            shell="/bin/false",
+        )
+        _ensure_supplementary_group(service_user, SYSTEM_USER)
+    keybase_user = _read_keybase_user()
+    _reconcile_report_group(keybase_user)
 
     # 'adm' group membership lets fw-admin read /var/log/auth.log (ssh-alert)
     try:
         grp.getgrnam("adm")
-        _ensure_supplementary_group(SYSTEM_USER, "adm")
+        _ensure_supplementary_group(SERVICE_USERS["ssh-alert"], "adm")
     except KeyError:
         _warn("Group 'adm' not found — ssh-alert may not be able to read auth.log")
 
-    _remove_supplementary_group(SYSTEM_USER, "docker")
-    _ok(f"'{SYSTEM_USER}' is not granted Docker group access")
+    for service_user in (SYSTEM_USER, *SERVICE_USERS.values()):
+        _remove_supplementary_group(service_user, "docker")
+    _ok("No nft-firewall service identity is granted Docker group access")
 
 
 # ── Step 2: Install code ──────────────────────────────────────────────────────
@@ -676,7 +770,7 @@ def step2_install_code() -> None:
     cfg_dir = project_root / "config"
     if cfg_dir.is_dir():
         dst_cfg = INSTALL_DIR / "config"
-        _copytree_replace(cfg_dir, dst_cfg, "config/")
+        _install_config_tree(cfg_dir, dst_cfg)
         _ok(f"Installed config/ → {dst_cfg}")
     else:
         _warn("config/ directory not found — skipping (firewall.ini must be added manually)")
@@ -798,8 +892,9 @@ def step3_scaffold_dirs() -> None:
     escalate to root on the next ``sudo /usr/local/bin/fw …`` invocation.
     Group is fw-admin so service accounts can still read the tree.
 
-    Runtime dirs (LIB_DIR, LOG_DIR, ETC_DIR) stay fw-admin-owned because
-    daemons must write state/logs there.
+    Runtime dirs use the shared fw-admin group. Sticky group-writable state/log
+    directories let each isolated service own its files without letting it
+    replace files owned by another service or root.
     """
     _header("Step 3 — Scaffold Directories & Ownership")
 
@@ -814,10 +909,83 @@ def step3_scaffold_dirs() -> None:
     _ok(f"chown -R root:{SYSTEM_USER}  {INSTALL_DIR}  (code, read-only for fw-admin)")
 
     # Runtime/state: fw-admin-owned (daemons must write here)
-    for d in (LIB_DIR, LOG_DIR, ETC_DIR):
-        d.chmod(0o750)
-        _run(["chown", "-R", f"{SYSTEM_USER}:{SYSTEM_USER}", str(d)])
-        _ok(f"chown -R {SYSTEM_USER}:{SYSTEM_USER}  {d}")
+    for d in (LIB_DIR, LOG_DIR):
+        d.chmod(0o1770)
+        _run(["chown", "-R", f"root:{SYSTEM_USER}", str(d)])
+        _ok(f"chown -R root:{SYSTEM_USER}  {d}")
+    ETC_DIR.chmod(0o750)
+    _run(["chown", "-R", f"root:{SYSTEM_USER}", str(ETC_DIR)])
+    _ok(f"chown -R root:{SYSTEM_USER}  {ETC_DIR}")
+
+    # Pre-create root-authoritative control-plane state so a group member
+    # cannot win a first-writer race in the shared sticky directory.
+    authoritative_state = {
+        LIB_DIR / "dynamic-sets.json": (
+            '{\n  "blocked_ips": [],\n  "trusted_ips": [],\n'
+            '  "geowhitelist_ips": [],\n  "dk_ips": [],\n'
+            '  "threatfeed_ips": [],\n  "geo_blocked_ips": [],\n'
+            '  "geo_block_owners": {}\n}\n'
+        ),
+        LIB_DIR / "threatfeed-state.json": '{"ips": []}\n',
+        LIB_DIR / "geoblock_state.json": '{}\n',
+    }
+
+    def ensure_authoritative_file(path: Path, initial: str) -> None:
+        fd = os.open(
+            path,
+            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
+            0o640,
+        )
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                _die(f"Unsafe authoritative state path: {path}")
+            if info.st_size == 0 and initial:
+                os.write(fd, initial.encode())
+                os.fsync(fd)
+            _set_authoritative_fd_owner(fd)
+            os.fchmod(fd, 0o640)
+            linked = os.stat(path, follow_symlinks=False)
+            if (
+                not stat.S_ISREG(linked.st_mode)
+                or (linked.st_dev, linked.st_ino) != (info.st_dev, info.st_ino)
+            ):
+                _die(f"Authoritative state path changed during setup: {path}")
+        finally:
+            os.close(fd)
+
+    for path, initial in authoritative_state.items():
+        ensure_authoritative_file(path, initial)
+
+    audit_log = LOG_DIR / "audit.jsonl"
+    ensure_authoritative_file(audit_log, "")
+
+    service_owned = {
+        LIB_DIR / "metrics.prom": SERVICE_USERS["metrics"],
+        LIB_DIR / "ssh-alert-ban.json": SERVICE_USERS["ssh-alert"],
+        LIB_DIR / "ssh-alert-auth.json": SERVICE_USERS["ssh-alert"],
+        LIB_DIR / "wg-endpoint-cache.json": SERVICE_USERS["watchdog"],
+        LOG_DIR / "watchdog.log": SERVICE_USERS["watchdog"],
+    }
+    for path, owner in service_owned.items():
+        if path.exists():
+            _run(["chown", f"{owner}:{SYSTEM_USER}", str(path)])
+
+    geo_cache = LIB_DIR / "geoip-cache"
+    geo_cache.mkdir(parents=True, exist_ok=True)
+    geo_cache.chmod(0o750)
+    _run(["chown", "-R", f"root:{SYSTEM_USER}", str(geo_cache)])
+
+    # Locks live outside daemon-writable state so fw-admin cannot unlink and
+    # replace a locked inode to bypass serialization.
+    LOCK_DIR.mkdir(parents=True, exist_ok=True)
+    LOCK_DIR.chmod(0o750)
+    lock_file = LOCK_DIR / "dynamic-sets.lock"
+    lock_file.touch(mode=0o660, exist_ok=True)
+    lock_file.chmod(0o660)
+    _run(["chown", f"root:{SYSTEM_USER}", str(LOCK_DIR)])
+    _run(["chown", f"root:{SYSTEM_USER}", str(lock_file)])
+    _ok(f"Root-controlled state locks: {LOCK_DIR}")
 
 
 # ── Step 4: Sudoers ───────────────────────────────────────────────────────────
@@ -829,37 +997,52 @@ def step4_install_sudoers() -> None:
     keybase_user = _read_keybase_user()
     _install_sudo_wrappers()
 
-    # Build the sudoers fragment
+    # Build per-service grants. No shared service identity receives the whole
+    # control-plane surface.
+    grants = {
+        SERVICE_USERS["webui"]: ["fw-nft", "fw-wg", "fw-ip", "fw-docker"],
+        SERVICE_USERS["doctor"]: ["fw-nft", "fw-wg", "fw-docker"],
+        SERVICE_USERS["metrics"]: ["fw-nft", "fw-wg"],
+        SERVICE_USERS["report"]: ["fw-nft", "fw-wg", "fw-ip", "fw-docker"],
+        SERVICE_USERS["listener"]: ["fw-action"],
+        SERVICE_USERS["ssh-alert"]: ["fw-action", "fw-nft"],
+        SERVICE_USERS["watchdog"]: [
+            "fw-nft", "fw-wg", "fw-wg-quick", "fw-ip", "fw-conntrack",
+            "fw-systemctl", "fw-docker",
+        ],
+        SERVICE_USERS["threatfeed"]: ["fw-threat-update"],
+        SERVICE_USERS["knockd"]: ["fw-nft"],
+    }
     fragment_lines = [
-        "# nft-firewall — least-privilege grants for the fw-admin service account.",
+        "# nft-firewall — isolated, least-privilege service grants.",
         "# Generated by setup.py — re-run 'sudo python3 /opt/nft-firewall/setup.py install'",
         "# to regenerate after changes.",
         "",
-        f"Defaults:{SYSTEM_USER} !requiretty",
-        "",
-        "# Firewall & VPN operations via argument-checking wrapper scripts.",
-        f"{SYSTEM_USER} ALL=(root) NOPASSWD: \\",
-        f"    {FW_BIN}, \\",
-        f"    {WRAPPER_DIR}/fw-nft, \\",
-        f"    {WRAPPER_DIR}/fw-wg, \\",
-        f"    {WRAPPER_DIR}/fw-wg-quick, \\",
-        f"    {WRAPPER_DIR}/fw-ip, \\",
-        f"    {WRAPPER_DIR}/fw-conntrack, \\",
-        f"    {WRAPPER_DIR}/fw-systemctl, \\",
-        f"    {WRAPPER_DIR}/fw-docker",
-        "",
     ]
+    for user, wrappers in grants.items():
+        fragment_lines += [f"Defaults:{user} !requiretty"]
+        for wrapper_name in wrappers:
+            fragment_lines.append(
+                f"{user} ALL=(root) NOPASSWD: {WRAPPER_DIR}/{wrapper_name}"
+            )
+        fragment_lines.append("")
 
     if keybase_user:
         fragment_lines += [
             "# Keybase notifications — wrapper opens a login session for the Keybase account",
-            f"{SYSTEM_USER} ALL=(root) NOPASSWD: {KEYBASE_WRAPPER}",
+            *[
+                f"{user} ALL=(root) NOPASSWD: {KEYBASE_WRAPPER}"
+                for user in (
+                    SERVICE_USERS["watchdog"], SERVICE_USERS["listener"],
+                    SERVICE_USERS["ssh-alert"], SERVICE_USERS["report"],
+                )
+            ],
             "",
         ]
     else:
         fragment_lines += [
             "# Keybase linux_user not detected in firewall.ini — add manually if needed:",
-            f"# {SYSTEM_USER} ALL=(root) NOPASSWD: {KEYBASE_WRAPPER}",
+            f"# notification service users require: {KEYBASE_WRAPPER}",
             "",
         ]
 
@@ -880,7 +1063,7 @@ def step4_install_sudoers() -> None:
     SUDOERS_FILE.chmod(0o440)   # sudo requires 440 or 640
     _ok(f"Installed {SUDOERS_FILE}")
     if keybase_user:
-        _ok(f"Keybase grant: {SYSTEM_USER} may run Keybase wrapper for '{keybase_user}'")
+        _ok(f"Keybase chat grant installed for isolated notification services ({keybase_user})")
     else:
         _warn("Keybase user not configured — add to firewall.ini [keybase] linux_user")
 
@@ -891,19 +1074,18 @@ def step4_install_sudoers() -> None:
 
 
 def _read_keybase_user() -> str:
-    """Return [keybase] linux_user from firewall.ini, checking install dir first."""
-    for ini_path in (
+    """Return [keybase] linux_user, preferring the newly configured source."""
+    source_exists = _CONF_FILE.exists()
+    candidates = (_CONF_FILE,) if source_exists else (
         INSTALL_DIR / "config" / "firewall.ini",
-        Path(__file__).resolve().parent / "config" / "firewall.ini",
-    ):
+    )
+    for ini_path in candidates:
         try:
             cfg = configparser.ConfigParser()
             cfg.read(str(ini_path))
-            u = cfg.get("keybase", "linux_user", fallback="").strip()
-            if u:
-                return u
+            return cfg.get("keybase", "linux_user", fallback="").strip()
         except Exception:
-            pass
+            return ""
     return ""
 
 
@@ -968,6 +1150,62 @@ def _install_keybase_wrapper(kb_user: str) -> None:
         '  echo "Keybase linux_user does not exist: $kb_user" >&2\n'
         "  exit 1\n"
         "fi\n"
+        'caller="${SUDO_USER:-root}"\n'
+        'allowed=0\n'
+        'case "${1:-}" in\n'
+        '  whoami) [[ "$#" -eq 1 ]] && allowed=1 ;;\n'
+        '  chat)\n'
+        '    case "${2:-}" in\n'
+        '      list-channels) [[ "$#" -eq 3 ]] && allowed=1 ;;\n'
+        '      create-channel) [[ "$#" -eq 4 ]] && allowed=1 ;;\n'
+        '      send)\n'
+        '        [[ "$#" -eq 4 || ( "$#" -eq 6 && "${3:-}" = "--channel" ) ]] && allowed=1\n'
+        '        ;;\n'
+        '      upload)\n'
+        '        if [[ "$caller" = "nft-reporter" || "$caller" = "root" ]]; then\n'
+        '          if [[ "$#" -eq 6 && "${3:-}" = "--title" ]]; then allowed=1; fi\n'
+        '          if [[ "$#" -eq 8 && "${3:-}" = "--channel" && "${5:-}" = "--title" ]]; then allowed=1; fi\n'
+        '        fi\n'
+        '        if [[ "$allowed" -eq 1 ]]; then\n'
+        '          upload_path="${!#}"\n'
+        '          resolved_upload="$(/usr/bin/realpath -e -- "$upload_path" 2>/dev/null || true)"\n'
+        '          [[ "$resolved_upload" == /run/nft-firewall-report/*.png ]] || allowed=0\n'
+        '          [[ "$(/usr/bin/dirname -- "$resolved_upload")" = "/run/nft-firewall-report" ]] || allowed=0\n'
+        '          [[ -f "$resolved_upload" && ! -L "$upload_path" ]] || allowed=0\n'
+        '          [[ "$(/usr/bin/stat -Lc %U:%h -- "$resolved_upload" 2>/dev/null || true)" = "nft-reporter:1" ]] || allowed=0\n'
+        '          if [[ "$allowed" -eq 1 ]]; then\n'
+        '            exec 9<"$resolved_upload"\n'
+        '            fd_identity="$(/usr/bin/stat -Lc %d:%i -- "/proc/self/fd/9")"\n'
+        '            /bin/chown root:nft-report /run/nft-firewall-report\n'
+        '            /bin/chmod 0510 /run/nft-firewall-report\n'
+        '            locked_upload="$(/usr/bin/realpath -e -- "$upload_path" 2>/dev/null || true)"\n'
+        '            path_identity="$(/usr/bin/stat -Lc %d:%i -- "$locked_upload" 2>/dev/null || true)"\n'
+        '            [[ "$locked_upload" = "$resolved_upload" && "$path_identity" = "$fd_identity" ]] || allowed=0\n'
+        '            if [[ "$allowed" -eq 1 ]]; then\n'
+        '              /bin/chown root:nft-report "$resolved_upload"\n'
+        '              /bin/chmod 0640 "$resolved_upload"\n'
+        '            fi\n'
+        '          fi\n'
+        '        fi\n'
+        '        ;;\n'
+        '      api)\n'
+        '        if [[ "$caller" = "nft-listener" || "$caller" = "root" ]] \\\n'
+        '           && [[ "$#" -eq 4 && "${3:-}" = "-m" ]] \\\n'
+        "           && /usr/bin/python3 -c 'import json,sys; p=json.loads(sys.argv[1]); assert p.get(\"method\") in {\"list\",\"read\",\"send\"}' \"$4\" 2>/dev/null; then\n"
+        '          allowed=1\n'
+        '        fi\n'
+        '        ;;\n'
+        '    esac\n'
+        '    ;;\n'
+        'esac\n'
+        'case "$caller" in\n'
+        '  root|nft-listener|nft-reporter|nft-watchdog|nft-ssh-alert) ;;\n'
+        '  *) allowed=0 ;;\n'
+        'esac\n'
+        'if [[ "$allowed" -ne 1 ]]; then\n'
+        '  echo "nft-keybase-notify: denied Keybase operation" >&2\n'
+        '  exit 126\n'
+        'fi\n'
         'kb_uid="$(id -u "$kb_user")"\n'
         'kb_home="$(getent passwd "$kb_user" | cut -d: -f6)"\n'
         'export HOME="$kb_home"\n'
@@ -1118,6 +1356,35 @@ def _configured_vpn_interface(default: str = "wg0") -> str:
     return vpn_if
 
 
+def _configured_ssh_port(default: int = 22) -> int:
+    """Return the configured SSH port for exact privileged wrapper rules."""
+    cfg = _read_install_config()
+    try:
+        port = cfg.getint("network", "ssh_port", fallback=default)
+    except ValueError:
+        _warn(f"Invalid ssh_port; falling back to {default}")
+        return default
+    if not 1 <= port <= 65535:
+        _warn(f"Invalid ssh_port {port!r}; falling back to {default}")
+        return default
+    return port
+
+
+def _configured_knock_ssh_port(default: int = 22) -> int:
+    """Return the effective SSH port opened by the knock daemon."""
+    cfg = _read_install_config()
+    fallback = _configured_ssh_port(default)
+    try:
+        port = cfg.getint("knockd", "ssh_port", fallback=fallback)
+    except ValueError:
+        _warn(f"Invalid knockd.ssh_port; falling back to {fallback}")
+        return fallback
+    if not 1 <= port <= 65535:
+        _warn(f"Invalid knockd.ssh_port {port!r}; falling back to {fallback}")
+        return fallback
+    return port
+
+
 def _wireguard_runtime_ready() -> bool:
     """Return True when watchdog can reasonably start during install."""
     vpn_if = _configured_vpn_interface()
@@ -1193,10 +1460,31 @@ def _write_executable(path: Path, content: str) -> None:
 
 def _install_sudo_wrappers() -> None:
     """Install root wrapper scripts that validate privileged command arguments."""
-    _write_executable(WRAPPER_DIR / "fw-nft", """#!/usr/bin/env bash
+    vpn_if = _configured_vpn_interface()
+    ssh_port = str(_configured_knock_ssh_port())
+
+    def emit(name: str, content: str) -> None:
+        content = content.replace("@VPN_IF@", vpn_if).replace("@SSH_PORT@", ssh_port)
+        _write_executable(WRAPPER_DIR / name, content)
+
+    emit("fw-nft", r"""#!/usr/bin/env bash
 # Wrapper installed by nft-firewall setup.py
 # Restricts privileged nftables operations to a strict allowlist.
 set -euo pipefail
+vpn_if="@VPN_IF@"
+ssh_port="@SSH_PORT@"
+caller="${SUDO_USER:-root}"
+
+# The same root-owned parser is shared, but each service identity receives only
+# the modes its job requires.
+case "$caller" in
+  nft-webui|nft-metrics|nft-reporter) [[ "${1:-}" = "list" ]] || exit 126 ;;
+  nft-doctor) [[ "${1:-}" = "list" || "${1:-}" = "--check" ]] || exit 126 ;;
+  nft-ssh-alert) [[ "${1:-}" = "list" && "${2:-}" = "set" && "${5:-}" = "blocked_ips" ]] || exit 126 ;;
+  nft-knockd) [[ "${1:-}" = "knock-add" || "${1:-}" = "knock-del" ]] || exit 126 ;;
+  nft-watchdog|fw-admin|root) ;;
+  *) echo "fw-nft: caller not authorized: $caller" >&2; exit 126 ;;
+esac
 
 # 1. Deny shell injection tokens in ANY argument
 for arg in "$@"; do
@@ -1210,51 +1498,165 @@ case "${1:-}" in
   list)
     case "${2:-}" in
       ruleset) [ "$#" -eq 2 ] && exec /usr/sbin/nft list ruleset ;;
-      set) [ "$#" -eq 5 ] && [ "${3:-}" = "ip" ] && [ "${4:-}" = "firewall" ] && case "${5:-}" in blocked_ips|trusted_ips|dk_ips|geowhitelist_ips) exec /usr/sbin/nft list set ip firewall "$5" ;; esac ;;
+      set) [ "$#" -eq 5 ] && [ "${3:-}" = "ip" ] && [ "${4:-}" = "firewall" ] && case "${5:-}" in blocked_ips|trusted_ips|dk_ips|geowhitelist_ips|threatfeed_ips|geo_blocked_ips) exec /usr/sbin/nft list set ip firewall "$5" ;; esac ;;
       chain) [ "$#" -eq 5 ] && [ "${3:-}" = "ip" ] && [ "${4:-}" = "firewall" ] && case "${5:-}" in input|output|forward) exec /usr/sbin/nft list chain ip firewall "$5" ;; esac ;;
       tables) [ "$#" -eq 3 ] && [ "${2:-}" = "tables" ] && [ "${3:-}" = "ip6" ] && exec /usr/sbin/nft list tables ip6 ;;
     esac
     ;;
-  add|delete)
-    if [ "$#" -eq 6 ] && [ "${2:-}" = "element" ] && [ "${3:-}" = "ip" ] && [ "${4:-}" = "firewall" ]; then
-       case "${5:-}" in blocked_ips|trusted_ips|dk_ips|geowhitelist_ips) exec /usr/sbin/nft "$1" element ip firewall "$5" "$6" ;; esac
-    fi
-    if [ "$1" = "delete" ] && [ "$#" -eq 7 ] && [ "${2:-}" = "rule" ] && [ "${3:-}" = "ip" ] && [ "${4:-}" = "firewall" ] && [ "${5:-}" = "input" ] && [ "${6:-}" = "handle" ]; then
-       exec /usr/sbin/nft delete rule ip firewall input handle "$7"
+  knock-add)
+    if [ "$#" -eq 2 ] && [[ "${2:-}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+      IFS=. read -r a b c d <<<"$2"
+      for octet in "$a" "$b" "$c" "$d"; do
+        [ "$octet" -le 255 ] || { echo "fw-nft: invalid IPv4 address" >&2; exit 126; }
+      done
+      exec /usr/sbin/nft --echo --json add rule ip firewall input \
+        iifname "$vpn_if" ip saddr "$2" tcp dport "$ssh_port" \
+        accept comment "nft-knockd"
     fi
     ;;
-  --check) [ "$#" -eq 3 ] && [ "${2:-}" = "--file" ] && exec /usr/sbin/nft --check --file "$3" ;;
+  knock-del)
+    if [ "$#" -eq 2 ] && [[ "${2:-}" =~ ^[0-9]+$ ]]; then
+      line="$(/usr/sbin/nft -a list chain ip firewall input \
+        | /usr/bin/awk -v handle="$2" '$0 ~ ("# handle " handle "$") { print; exit }')"
+      [[ "$line" == *'comment "nft-knockd"'* ]] \
+        && exec /usr/sbin/nft delete rule ip firewall input handle "$2"
+    fi
+    ;;
+  --check)
+    if [ "$#" -eq 3 ] && [ "${2:-}" = "--file" ] && exec 3<"$3" \
+       && [ "$(/usr/bin/stat -Lc %F -- /proc/self/fd/3)" = "regular file" ] \
+       && [ "$(/usr/bin/stat -Lc %U -- /proc/self/fd/3)" = "$caller" ]; then
+      umask 077
+      snapshot_dir="$(/usr/bin/mktemp -d /run/nft-firewall-check.XXXXXX)"
+      snapshot="$snapshot_dir/ruleset.conf"
+      cleanup_check_snapshot() { /bin/rm -rf -- "$snapshot_dir"; }
+      trap cleanup_check_snapshot EXIT HUP INT TERM
+      /bin/cat <&3 >"$snapshot"
+      /bin/chmod 0400 "$snapshot"
+      if LC_ALL=C /usr/bin/grep -Eq '(^|[[:space:];{}])include[[:space:]]' "$snapshot"; then
+        exit 126
+      fi
+      /usr/sbin/nft --check --file "$snapshot"
+      exit $?
+    fi
+    ;;
+  --check-persisted)
+    [ "$#" -eq 1 ] && exec /usr/sbin/nft --check --file /etc/nftables.conf
+    ;;
   --file|-f) [ "$#" -eq 2 ] && [ "${2:-}" = "/etc/nftables.conf" ] && exec /usr/sbin/nft -f /etc/nftables.conf ;;
-
-  --echo) [ "$#" -eq 8 ] && [ "${2:-}" = "--json" ] && [ "${3:-}" = "add" ] && [ "${4:-}" = "rule" ] && [ "${5:-}" = "ip" ] && [ "${6:-}" = "firewall" ] && [ "${7:-}" = "input" ] && exec /usr/sbin/nft --echo --json add rule ip firewall input "$8" ;;
 esac
 echo "fw-nft: denied arguments: $*" >&2
 exit 126
 """)
-    _write_executable(WRAPPER_DIR / "fw-wg", """#!/usr/bin/env bash
+    emit("fw-wg", r"""#!/usr/bin/env bash
 set -euo pipefail
+vpn_if="@VPN_IF@"
+caller="${SUDO_USER:-root}"
+case "$caller" in
+  nft-webui|nft-doctor|nft-metrics|nft-reporter)
+    [[ "${1:-}" = "show" || "${1:-}" = "config-endpoint" ]] || exit 126
+    ;;
+  nft-watchdog|fw-admin|root) ;;
+  *) exit 126 ;;
+esac
 case "${1:-}" in
-  show) exec /usr/bin/wg "$@" ;;
-  set) [ "${3:-}" = "peer" ] && [ "${5:-}" = "endpoint" ] && exec /usr/bin/wg "$@" ;;
+  show)
+    [ "$#" -eq 3 ] && [ "${2:-}" = "$vpn_if" ] && case "${3:-}" in
+      latest-handshakes|transfer) exec /usr/bin/wg "$@" ;;
+    esac
+    ;;
+  config-endpoint)
+    [ "$#" -eq 2 ] && [ "${2:-}" = "$vpn_if" ] \
+      && exec /usr/local/lib/nft-firewall/fw-wg-inspect "$vpn_if"
+    ;;
+  set)
+    if [ "$#" -eq 6 ] && [ "${2:-}" = "$vpn_if" ] && [ "${3:-}" = "peer" ] \
+       && [[ "${4:-}" =~ ^[A-Za-z0-9+/]{43}=$ ]] && [ "${5:-}" = "endpoint" ] \
+       && [[ "${6:-}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$ ]]; then
+      exec /usr/bin/wg "$@"
+    fi
+    ;;
 esac
 echo "fw-wg: denied arguments: $*" >&2
 exit 126
 """)
-    _write_executable(WRAPPER_DIR / "fw-wg-quick", """#!/usr/bin/env bash
+    emit("fw-wg-quick", r"""#!/usr/bin/env bash
 set -euo pipefail
+vpn_if="@VPN_IF@"
 case "${1:-}" in
-  up|down) exec /usr/bin/wg-quick "$@" ;;
+  up|down) [ "$#" -eq 2 ] && [ "${2:-}" = "$vpn_if" ] && exec /usr/bin/wg-quick "$@" ;;
+  recover)
+    [ "$#" -eq 3 ] && [ "${2:-}" = "$vpn_if" ] \
+      && [[ "${3:-}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] \
+      && exec /usr/local/lib/nft-firewall/fw-wg-recover "$vpn_if" "$3"
+    ;;
 esac
 echo "fw-wg-quick: denied arguments: $*" >&2
 exit 126
 """)
-    _write_executable(WRAPPER_DIR / "fw-ip", """#!/usr/bin/env bash
+    emit("fw-wg-inspect", """#!/usr/bin/env bash
 set -euo pipefail
+vpn_if="@VPN_IF@"
+[ "$#" -eq 1 ] && [ "${1:-}" = "$vpn_if" ] || exit 126
+config="/etc/wireguard/${vpn_if}.conf"
+[ -f "$config" ] || exit 1
+exec /usr/bin/awk -F= '
+  /^[[:space:]]*PublicKey[[:space:]]*=/ && !seen_key++ {
+    value=substr($0, index($0, "=") + 1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", value); print "PublicKey = " value
+  }
+  /^[[:space:]]*Endpoint[[:space:]]*=/ && !seen_endpoint++ {
+    value=substr($0, index($0, "=") + 1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", value); print "Endpoint = " value
+  }
+' "$config"
+""")
+    emit("fw-wg-recover", r"""#!/usr/bin/env bash
+set -euo pipefail
+vpn_if="@VPN_IF@"
+[ "$#" -eq 2 ] && [ "${1:-}" = "$vpn_if" ] \
+  && [[ "${2:-}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || exit 126
+IFS=. read -r a b c d <<<"$2"
+for octet in "$a" "$b" "$c" "$d"; do [ "$octet" -le 255 ] || exit 126; done
+config="/etc/wireguard/${vpn_if}.conf"
+[ -f "$config" ] || exit 1
+tmp_dir="$(/usr/bin/mktemp -d /run/nft-wg-recover.XXXXXX)"
+trap '/usr/bin/rm -rf -- "$tmp_dir"' EXIT
+tmp_conf="$tmp_dir/${vpn_if}.conf"
+/usr/bin/awk -v new_ip="$2" '
+  BEGIN { in_first_peer=0; seen_peer=0; endpoint_rewritten=0 }
+  /^[[:space:]]*\[Peer\][[:space:]]*$/ {
+    if (!seen_peer) { seen_peer=1; in_first_peer=1 } else { in_first_peer=0 }
+    print; next
+  }
+  /^[[:space:]]*\[[^]]+\][[:space:]]*$/ { in_first_peer=0; print; next }
+  in_first_peer && !endpoint_rewritten && /^[[:space:]]*Endpoint[[:space:]]*=/ {
+    if (match($0, /:[0-9]+[[:space:]]*$/)) {
+      prefix=substr($0, 1, index($0, "="))
+      gsub(/[[:space:]]*$/, "", prefix)
+      port=substr($0, RSTART)
+      $0=prefix " " new_ip port
+      endpoint_rewritten=1
+    }
+  }
+  { print }
+  END { if (!endpoint_rewritten) exit 1 }
+' "$config" > "$tmp_conf"
+/usr/bin/chmod 600 "$tmp_conf"
+/usr/bin/wg-quick up "$tmp_conf"
+""")
+    emit("fw-ip", """#!/usr/bin/env bash
+set -euo pipefail
+vpn_if="@VPN_IF@"
+caller="${SUDO_USER:-root}"
+case "$caller" in
+  nft-webui|nft-reporter)
+    case "${1:-}:${2:-}" in link:show|addr:show) ;; *) exit 126 ;; esac
+    ;;
+  nft-watchdog|fw-admin|root) ;;
+  *) exit 126 ;;
+esac
 case "${1:-}" in
-  link) case "${2:-}" in show|delete) exec /usr/bin/ip "$@" ;; esac ;;
-  addr) [ "${2:-}" = "show" ] && exec /usr/bin/ip "$@" ;;
-  -4) [ "${2:-}" = "addr" ] && [ "${3:-}" = "show" ] && exec /usr/bin/ip "$@" ;;
-  -o) [ "${2:-}" = "link" ] && [ "${3:-}" = "show" ] && exec /usr/bin/ip "$@" ;;
+  link) [ "$#" -eq 3 ] && [ "${3:-}" = "$vpn_if" ] && case "${2:-}" in show|delete) exec /usr/bin/ip "$@" ;; esac ;;
+  addr) [ "$#" -eq 3 ] && [ "${2:-}" = "show" ] && [ "${3:-}" = "$vpn_if" ] && exec /usr/bin/ip "$@" ;;
 esac
 echo "fw-ip: denied arguments: $*" >&2
 exit 126
@@ -1275,32 +1677,78 @@ esac
 echo "fw-docker: denied arguments: $*" >&2
 exit 126
 """)
-    _write_executable(WRAPPER_DIR / "fw-conntrack", """#!/usr/bin/env bash
+    emit("fw-conntrack", """#!/usr/bin/env bash
 set -euo pipefail
-[ "${1:-}" = "-F" ] && exec /usr/sbin/conntrack "$@"
+[ "$#" -eq 1 ] && [ "${1:-}" = "-F" ] && exec /usr/sbin/conntrack -F
 echo "fw-conntrack: denied arguments: $*" >&2
 exit 126
 """)
-    _write_executable(WRAPPER_DIR / "fw-systemctl", """#!/usr/bin/env bash
+    emit("fw-systemctl", """#!/usr/bin/env bash
 set -euo pipefail
+vpn_if="@VPN_IF@"
+unit="wg-quick@${vpn_if}.service"
 case "${1:-}" in
   start)
-    case "${2:-}" in
-      wg-quick@*.service|wg-quick@*)
-        unit="${2%.service}"
-        iface="${unit#wg-quick@}"
-        if /usr/bin/ip link show dev "$iface" >/dev/null 2>&1; then
-          exit 0
-        fi
-        exec /usr/bin/systemctl "$@"
-        ;;
-    esac
+    if [ "$#" -ne 2 ] || [ "${2:-}" != "$unit" ]; then
+      echo "fw-systemctl: denied arguments: $*" >&2
+      exit 126
+    fi
+    if /usr/bin/ip link show dev "$vpn_if" >/dev/null 2>&1; then
+      exit 0
+    fi
+    exec /usr/bin/systemctl start "$unit"
     ;;
   stop|restart|reload)
-    case "${2:-}" in wg-quick@*.service|wg-quick@*) exec /usr/bin/systemctl "$@" ;; esac
+    [ "$#" -eq 2 ] && [ "${2:-}" = "$unit" ] && exec /usr/bin/systemctl "$1" "$unit"
     ;;
 esac
 echo "fw-systemctl: denied arguments: $*" >&2
+exit 126
+""")
+    emit("fw-action", r"""#!/usr/bin/env bash
+set -euo pipefail
+caller="${SUDO_USER:-root}"
+case "$caller" in
+  nft-ssh-alert) [ "${1:-}" = "block" ] || exit 126 ;;
+  nft-listener|fw-admin|root) ;;
+  *) exit 126 ;;
+esac
+
+valid_target() {
+  local value="$1" octet prefix
+  [[ "$value" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]] || return 1
+  IFS=./ read -r a b c d prefix <<<"$value"
+  for octet in "$a" "$b" "$c" "$d"; do
+    [ "$octet" -le 255 ] || return 1
+  done
+  [ -z "${prefix:-}" ] || { [ "$prefix" -ge 8 ] && [ "$prefix" -le 32 ]; }
+}
+
+case "${1:-}" in
+  status|rules|ip-list|access)
+    [ "$#" -eq 1 ] && exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/local/bin/fw "$1"
+    ;;
+  block|unblock|disallow)
+    [ "$#" -eq 2 ] && valid_target "$2" \
+      && exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/local/bin/fw "$1" "$2"
+    ;;
+  allow)
+    if { [ "$#" -eq 2 ] || [ "$#" -eq 3 ]; } && valid_target "$2"; then
+      duration="${3:-}"
+      duration="${duration,,}"
+      if [ "$#" -eq 2 ] || { [[ "$duration" =~ ^([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?$ ]] && [[ "$duration" =~ [1-9] ]]; }; then
+        exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/local/bin/fw "$@"
+      fi
+    fi
+    ;;
+esac
+echo "fw-action: denied arguments" >&2
+exit 126
+""")
+    emit("fw-threat-update", """#!/usr/bin/env bash
+set -euo pipefail
+[ "$#" -eq 0 ] && exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/local/bin/fw threat-update
+echo "fw-threat-update: no arguments permitted" >&2
 exit 126
 """)
     _ok(f"Installed sudo wrapper scripts in {WRAPPER_DIR}")
@@ -1311,10 +1759,6 @@ exit 126
 # Each tuple is (regex pattern, replacement) applied line-by-line.
 # Replacements use named backreferences so the directive key is preserved.
 _PATCHES: List[Tuple[str, str]] = [
-    # User=<anything>  →  User=fw-admin
-    (r"^(User=).*$",
-     rf"\g<1>{SYSTEM_USER}"),
-
     # WorkingDirectory=<anything>  →  WorkingDirectory=/opt/nft-firewall
     (r"^(WorkingDirectory=).*$",
      rf"\g<1>{INSTALL_DIR}"),
@@ -1357,6 +1801,12 @@ def step5_deploy_services() -> None:
             "Run setup.py from the repository root."
         )
 
+    # Remove the superseded second threat-feed schedule. Keeping both pairs
+    # allows overlapping reconciliation jobs against the same state file.
+    for legacy in ("nft-threat-update.timer", "nft-threat-update.service"):
+        _run(["systemctl", "disable", "--now", legacy], check=False)
+        (SYSTEMD_DST / legacy).unlink(missing_ok=True)
+
     unit_files = sorted(SYSTEMD_SRC.glob("*.service")) + sorted(SYSTEMD_SRC.glob("*.timer"))
     if not unit_files:
         _die(f"No .service or .timer files found in {SYSTEMD_SRC}")
@@ -1364,19 +1814,7 @@ def step5_deploy_services() -> None:
     for src in unit_files:
         try:
             raw = src.read_text()
-            if src.name in _ROOT_UNITS:
-                # Apply all patches EXCEPT User= so User=root is preserved
-                patched_lines = []
-                for line in raw.splitlines(keepends=True):
-                    stripped = line.rstrip("\n")
-                    for pattern, replacement in _PATCHES:
-                        if "User=" in pattern:
-                            continue
-                        stripped = re.sub(pattern, replacement, stripped)
-                    patched_lines.append(stripped + ("\n" if line.endswith("\n") else ""))
-                patched = "".join(patched_lines)
-            else:
-                patched = _patch_unit(raw)
+            patched = _patch_unit(raw)
             dst = SYSTEMD_DST / src.name
             dst.write_text(patched)
             dst.chmod(0o644)
@@ -1423,7 +1861,7 @@ def step6_reload_and_restart() -> None:
             )
             _warn(f"{unit} failed to restart:\n{jctl.stdout.strip()}")
 
-    timers: List[str] = TIMERS if keybase_ready else []
+    timers: List[str] = CORE_TIMERS + (KEYBASE_TIMERS if keybase_ready else [])
     for tmr in timers:
         unit = f"{tmr}.timer"
         _run(["systemctl", "enable", unit], check=False)
@@ -1573,7 +2011,7 @@ def cmd_status() -> None:
     print()
     all_units = (
         [f"{s}.service" for s in ACTIVE_SERVICES]
-        + [f"{t}.timer" for t in TIMERS]
+        + [f"{t}.timer" for t in CORE_TIMERS + KEYBASE_TIMERS]
     )
     for unit in all_units:
         r = subprocess.run(
@@ -1596,7 +2034,7 @@ def cmd_uninstall() -> None:
 
     all_units = (
         [f"{s}.service" for s in ACTIVE_SERVICES]
-        + [f"{t}.timer" for t in TIMERS]
+        + [f"{t}.timer" for t in CORE_TIMERS + KEYBASE_TIMERS]
     )
 
     _info("Stopping and disabling units ...")

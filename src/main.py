@@ -26,9 +26,12 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import grp
 import hashlib
 import json
 import os
+import pwd
+import stat
 import subprocess
 import sys
 from datetime import datetime
@@ -43,6 +46,7 @@ _ETC_CONF      = Path("/etc/nft-firewall/firewall.ini")
 _SYSTEM_CONF   = Path("/etc/nft-watchdog.conf")
 _MARKERS_FILE  = Path("/var/lib/nft-firewall/watchdog-markers.json")
 _NFT_CONF      = Path("/etc/nftables.conf")
+_REPORT_IMAGE_DIR = Path("/run/nft-firewall-report")
 _PORT_LABEL_SECTION = "port_labels"
 _PORT_LABEL_PREFIX = {
     "extra_ports": "vpn_tcp",
@@ -100,7 +104,12 @@ def _load_config() -> configparser.ConfigParser:
     return cfg
 
 
-def _build_ruleset_config(cfg: configparser.ConfigParser, profile_name: str):
+def _build_ruleset_config(
+    cfg: configparser.ConfigParser,
+    profile_name: str,
+    *,
+    merge_live_state: bool = True,
+):
     """Build a :class:`~core.rules.RulesetConfig` from INI config + profile.
 
     Reads the ``[network]`` section for topology values and overlays the
@@ -177,7 +186,11 @@ def _build_ruleset_config(cfg: configparser.ConfigParser, profile_name: str):
         ]
 
     container_supernet = cfg.get("network", "container_supernet", fallback="172.16.0.0/12")
-    dynamic_sets = state.merge_live_sets_into_persistent()
+    dynamic_sets = (
+        state.merge_live_sets_into_persistent()
+        if merge_live_state
+        else state.load_persistent_sets()
+    )
     docker_networks = detect_bridge_networks(container_supernet)
 
     conf = RulesetConfig(
@@ -200,6 +213,8 @@ def _build_ruleset_config(cfg: configparser.ConfigParser, profile_name: str):
         trusted_ips        = dynamic_sets.get(state.SET_TRUSTED, []),
         geowhitelist_ips   = dynamic_sets.get(state.SET_WHITELIST, []),
         dk_ips             = dynamic_sets.get(state.SET_DK, []),
+        threatfeed_ips     = dynamic_sets.get(state.SET_THREATFEED, []),
+        geo_blocked_ips    = dynamic_sets.get(state.SET_GEO_BLOCKED, []),
     )
 
     # RUNTIME VALIDATION: Ensure interfaces actually exist when NOT in preflight/install mode
@@ -890,7 +905,7 @@ def _reapply_geoblocks() -> None:
 
 # ── Command handlers ──────────────────────────────────────────────────────────
 
-def _cmd_apply(args: argparse.Namespace) -> bool:
+def _cmd_apply_locked(args: argparse.Namespace) -> bool:
     """apply <profile> [--dry-run] [--safe]"""
     import select
     from core.rules import generate_ruleset
@@ -921,21 +936,25 @@ def _cmd_apply(args: argparse.Namespace) -> bool:
         _die(f"Backup failed — aborting apply: {exc}")
 
     try:
-        state.apply_ruleset(ruleset)
-        state.save_conf(ruleset)
-    except RuntimeError as exc:
-        print(f"[error] Apply failed: {exc}", file=sys.stderr)
+        rollback_guard = state.arm_rollback_guard(backup_path)
+    except (OSError, RuntimeError, ValueError) as exc:
+        _die(f"Rollback guard failed — aborting apply: {exc}")
+
+    def rollback_failed_change(message: str) -> None:
+        print(f"[error] {message}", file=sys.stderr)
         print("[error] Attempting rollback ...", file=sys.stderr)
-        if backup_path is not None:
-            try:
-                state.restore_ruleset(backup_path)
-                print("[ok] Rollback succeeded.", file=sys.stderr)
-            except RuntimeError as rb_exc:
-                print(f"[error] Rollback also failed: {rb_exc}", file=sys.stderr)
-        else:
-            print("[error] No backup path available — manual intervention required.",
-                  file=sys.stderr)
+        try:
+            state.restore_ruleset(backup_path)
+            print("[ok] Rollback succeeded.", file=sys.stderr)
+            state.disarm_rollback_guard(rollback_guard)
+        except (OSError, RuntimeError) as rb_exc:
+            print(f"[error] Rollback also failed: {rb_exc}", file=sys.stderr)
         sys.exit(1)
+
+    try:
+        state.apply_ruleset(ruleset)
+    except (OSError, RuntimeError) as exc:
+        rollback_failed_change(f"Apply failed: {exc}")
 
     if args.safe:
         print("\n--- ⚠️  SAFE MODE ---")
@@ -948,6 +967,11 @@ def _cmd_apply(args: argparse.Namespace) -> bool:
             confirmed = False
 
         if confirmed:
+            state.disarm_rollback_guard(rollback_guard)
+            try:
+                state.save_conf(ruleset)
+            except (OSError, RuntimeError) as exc:
+                rollback_failed_change(f"Persistence failed: {exc}")
             print("[ok] CONFIRMED — new rules are now permanent.")
             _write_watchdog_markers(ruleset_cfg)
             _reapply_geoblocks()
@@ -958,15 +982,31 @@ def _cmd_apply(args: argparse.Namespace) -> bool:
                 try:
                     state.restore_ruleset(backup_path)
                     print("[ok] Rollback complete.")
+                    state.disarm_rollback_guard(rollback_guard)
                     return False
                 except RuntimeError as exc:
                     _die(f"Rollback failed: {exc}")
             else:
                 _die("No backup path available — manual intervention required.")
     else:
+        try:
+            state.save_conf(ruleset)
+        except (OSError, RuntimeError) as exc:
+            rollback_failed_change(f"Persistence failed: {exc}")
+        state.disarm_rollback_guard(rollback_guard)
         _write_watchdog_markers(ruleset_cfg)
         _reapply_geoblocks()
         return True
+
+
+def _cmd_apply(args: argparse.Namespace) -> bool:
+    """Build and apply a ruleset under the dynamic-state transaction lock."""
+    from core import state
+
+    if args.dry_run:
+        return _cmd_apply_locked(args)
+    with state.firewall_transaction_lock():
+        return _cmd_apply_locked(args)
 
 
 def _cmd_safe_apply(args: argparse.Namespace) -> bool:
@@ -1362,7 +1402,7 @@ def _cmd_doctor(args: argparse.Namespace) -> None:
         checks.append(("config sanity", "ok", "explicit config values parse cleanly"))
 
     try:
-        ruleset_cfg = _build_ruleset_config(cfg, profile)
+        ruleset_cfg = _build_ruleset_config(cfg, profile, merge_live_state=False)
         checks.append(("config", "ok", f"profile={profile} phy_if={ruleset_cfg.phy_if} vpn={ruleset_cfg.vpn_interface}"))
     except (KeyError, ValueError, SystemExit) as exc:
         checks.append(("config", "fail", str(exc)))
@@ -1562,8 +1602,78 @@ def _cmd_status(_args: argparse.Namespace) -> None:
     print(build_status_report(cfg_path))
 
 
+def _managed_report_image_dir() -> "Path | None":
+    """Return the systemd-owned image handoff directory when it is authentic."""
+    if os.environ.get("NFT_FIREWALL_REPORT_DIR") != str(_REPORT_IMAGE_DIR):
+        return None
+    try:
+        info = os.lstat(_REPORT_IMAGE_DIR)
+        expected_uid = pwd.getpwnam("nft-reporter").pw_uid
+        expected_gid = grp.getgrnam("nft-report").gr_gid
+    except (KeyError, OSError):
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    if info.st_uid != expected_uid or info.st_gid != expected_gid:
+        return None
+    if stat.S_IMODE(info.st_mode) != 0o710:
+        return None
+    return _REPORT_IMAGE_DIR
+
+
+def _grant_report_image_access(directory: Path, image_path: Path) -> None:
+    """Grant the configured Keybase account access to one transient image."""
+    from utils.keybase import _load_config
+
+    keybase_user = _load_config().get(
+        "keybase",
+        "linux_user",
+        fallback="",
+    ).strip()
+    if not keybase_user:
+        raise RuntimeError(
+            "Image reports require an explicit keybase.linux_user configuration"
+        )
+    try:
+        pwd.getpwnam(keybase_user)
+    except KeyError as exc:
+        raise RuntimeError(
+            f"Cannot grant report access to unknown Keybase user: {keybase_user}"
+        ) from exc
+
+    acl_commands = (
+        [
+            "/usr/bin/setfacl",
+            "--no-mask",
+            "--modify",
+            f"user:{keybase_user}:--x",
+            str(directory),
+        ],
+        [
+            "/usr/bin/setfacl",
+            "--no-mask",
+            "--modify",
+            f"user:{keybase_user}:r--",
+            str(image_path),
+        ],
+    )
+    for command in acl_commands:
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError(
+                "Could not grant Keybase report access: "
+                f"{result.stderr.strip()}"
+            )
+
+
 def _cmd_firewall_report(args: argparse.Namespace) -> None:
     """firewall-report — build status report and send it to Keybase."""
+    report_dir: "Path | None" = None
+    if getattr(args, "image", False):
+        report_dir = _managed_report_image_dir()
+        if report_dir is None:
+            _die("Image reports require the managed daily-report service runtime.")
+
     from utils.formatter import build_status_report
     from utils.keybase import notify
 
@@ -1584,22 +1694,31 @@ def _cmd_firewall_report(args: argparse.Namespace) -> None:
         from utils.keybase import upload_file
         from utils.report_image import render_report_png
 
+        image_path: "Path | None" = None
+        uploaded = False
         try:
-            image_path = render_report_png(report, theme=getattr(args, "image_theme", "dark"))
+            image_path = render_report_png(
+                report,
+                temp_dir=report_dir,
+                output_mode=0o640,
+                theme=getattr(args, "image_theme", "dark"),
+            )
+            _grant_report_image_access(report_dir, image_path)
+            print("[report] Image rendered for upload")
+            uploaded = upload_file(
+                image_path,
+                title="NFT Firewall Weekly Report",
+                tags="shield",
+                priority="default",
+            )
         except RuntimeError as exc:
             _die(str(exc))
-
-        print(f"[report] Image rendered: {image_path}")
-        uploaded = upload_file(
-            image_path,
-            title="NFT Firewall Weekly Report",
-            tags="shield",
-            priority="default",
-        )
-        try:
-            image_path.unlink()
-        except OSError:
-            pass
+        finally:
+            if image_path is not None:
+                try:
+                    image_path.unlink()
+                except OSError:
+                    pass
         if not uploaded:
             _die("Report text sent but image upload failed — check Keybase upload support.")
 

@@ -120,8 +120,58 @@ def test_firewall_threatfeed_service_uses_real_cli_command():
     )
     text = service.read_text()
 
-    assert "ExecStart=/usr/local/bin/fw threat-update" in text
+    assert "ExecStart=/usr/bin/sudo -n /usr/local/lib/nft-firewall/fw-threat-update" in text
     assert "threatfeed update" not in text
+    assert not service.with_name("nft-threat-update.service").exists()
+    assert not service.with_name("nft-threat-update.timer").exists()
+
+
+def test_daily_report_uses_traversable_shared_runtime_directory():
+    text = (
+        Path(__file__).resolve().parent.parent.parent
+        / "systemd"
+        / "nft-daily-report.service"
+    ).read_text()
+
+    assert "PrivateTmp=true" in text
+    assert "RuntimeDirectory=nft-firewall-report" in text
+    assert "Group=nft-report" in text
+    assert "SupplementaryGroups=fw-admin" in text
+    assert "RuntimeDirectoryMode=0710" in text
+    assert "NFT_FIREWALL_REPORT_DIR=/run/nft-firewall-report" in text
+
+def test_all_firewall_services_have_baseline_systemd_hardening():
+    service_dir = Path(__file__).resolve().parent.parent.parent / "systemd"
+    required = {
+        "UMask=0077",
+        "PrivateTmp=true",
+        "ProtectClock=true",
+        "ProtectControlGroups=true",
+        "ProtectHostname=true",
+        "ProtectKernelLogs=true",
+        "ProtectKernelModules=true",
+        "LockPersonality=true",
+        "RestrictRealtime=true",
+        "SystemCallArchitectures=native",
+    }
+
+    for service in service_dir.glob("*.service"):
+        directives = set(service.read_text().splitlines())
+        assert required <= directives, f"{service.name} missing {sorted(required - directives)}"
+
+
+def test_knockd_has_only_the_capabilities_required_for_capture_and_nft():
+    service = (
+        Path(__file__).resolve().parent.parent.parent
+        / "systemd"
+        / "nft-knockd.service"
+    ).read_text()
+
+    assert "AmbientCapabilities=CAP_NET_RAW" in service
+    assert (
+        "CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_AUDIT_WRITE"
+        in service
+    )
 
 
 def test_watchdog_unit_uses_privileged_systemctl_wrapper():
@@ -140,9 +190,10 @@ def test_systemctl_wrapper_skips_start_when_wireguard_interface_exists():
     setup_py = Path(__file__).resolve().parent.parent.parent / "setup.py"
     text = setup_py.read_text()
 
-    assert 'unit="${2%.service}"' in text
-    assert 'iface="${unit#wg-quick@}"' in text
-    assert '/usr/bin/ip link show dev "$iface"' in text
+    assert 'vpn_if="@VPN_IF@"' in text
+    assert 'unit="wg-quick@${vpn_if}.service"' in text
+    assert '[ "$#" -ne 2 ] || [ "${2:-}" != "$unit" ]' in text
+    assert '/usr/bin/ip link show dev "$vpn_if"' in text
     assert 'exit 0' in text
 
 
@@ -181,6 +232,14 @@ def test_unit_patching_uses_configured_wireguard_interface(monkeypatch, tmp_path
 
     assert "wg-quick@wg-test.service" in patched
     assert "wg-quick@wg0.service" not in patched
+
+
+def test_unit_patching_preserves_isolated_service_user(monkeypatch):
+    import setup
+
+    monkeypatch.setattr(setup, "_configured_vpn_interface", lambda: "wg0")
+
+    assert "User=nft-webui" in setup._patch_unit("User=nft-webui\n")
 
 
 def test_uninstall_flushes_live_ruleset(monkeypatch):
@@ -369,6 +428,13 @@ def test_step6_skips_optional_services_without_runtime_prereqs(monkeypatch):
     assert ["systemctl", "restart", "nft-listener.service"] not in calls
     assert ["systemctl", "enable", "nft-daily-report.timer"] not in calls
     assert ["systemctl", "restart", "nft-daily-report.timer"] not in calls
+    for unit in (
+        "nft-firewall-doctor.timer",
+        "nft-firewall-threatfeed.timer",
+        "nft-metrics.timer",
+    ):
+        assert ["systemctl", "enable", unit] in calls
+        assert ["systemctl", "restart", unit] in calls
 
 
 def test_step6_starts_optional_services_when_runtime_prereqs_exist(monkeypatch):
@@ -429,6 +495,34 @@ def test_keybase_chatops_ready_requires_working_wrapper(monkeypatch, tmp_path):
     assert setup._keybase_chatops_ready()
     assert calls[0][0] == [str(wrapper), "whoami"]
     assert calls[0][1]["env"]["NFT_FIREWALL_KEYBASE_USER"] == "botuser"
+
+
+def test_keybase_wrapper_is_limited_to_required_chat_operations(monkeypatch, tmp_path):
+    import setup
+
+    wrapper = tmp_path / "nft-keybase-notify"
+    monkeypatch.setattr(setup, "KEYBASE_WRAPPER", wrapper)
+    monkeypatch.setattr(
+        setup.pwd,
+        "getpwnam",
+        lambda _user: type("PW", (), {"pw_dir": "/home/bot", "pw_uid": 1000})(),
+    )
+    monkeypatch.setattr(setup, "_ok", lambda *_a, **_kw: None)
+
+    setup._install_keybase_wrapper("bot")
+    text = wrapper.read_text()
+
+    assert "case \"${1:-}\" in" in text
+    assert "whoami)" in text
+    assert "chat)" in text
+    for verb in ("list-channels", "create-channel", "send", "upload", "api"):
+        assert f"{verb})" in text
+    assert "denied Keybase operation" in text
+    assert 'exec 9<"$resolved_upload"' in text
+    assert 'chown root:nft-report /run/nft-firewall-report' in text
+    assert 'chmod 0510 /run/nft-firewall-report' in text
+    assert '"/proc/self/fd/9"' in text
+    assert 'dirname -- "$resolved_upload"' in text
 
 
 def test_keybase_chatops_ready_rejects_logged_out_wrapper(monkeypatch, tmp_path):
@@ -645,7 +739,7 @@ def test_reconfigure_defaults_preserve_installed_config_from_temp_checkout(monke
     assert cfg.get("keybase", "target_user") == "blackflagdata"
 
 
-def test_install_dir_is_root_owned_not_fw_admin(monkeypatch):
+def test_install_dir_is_root_owned_not_fw_admin(monkeypatch, tmp_path):
     """INSTALL_DIR (code) must NOT be chowned to fw-admin.
 
     A daemon running as fw-admin must not be able to rewrite
@@ -662,17 +756,17 @@ def test_install_dir_is_root_owned_not_fw_admin(monkeypatch):
     monkeypatch.setattr(setup, "_warn", lambda *a, **kw: None)
     monkeypatch.setattr(setup, "_header", lambda *a, **kw: None)
 
-    # Stop mkdir/chmod from touching the host
-    class _Stub:
-        def __init__(self, p): self._p = p
-        def __str__(self): return str(self._p)
-        def mkdir(self, *a, **kw): pass
-        def chmod(self, *a, **kw): pass
-    monkeypatch.setattr(setup, "FIREWALL_DIRS", tuple(_Stub(p) for p in setup.FIREWALL_DIRS))
-    monkeypatch.setattr(setup, "COSMOS_COMPOSE_DIR", _Stub(setup.COSMOS_COMPOSE_DIR))
-    # step3 also chmods the runtime dirs directly — never touch the real host.
-    for _name in ("LIB_DIR", "LOG_DIR", "ETC_DIR"):
-        monkeypatch.setattr(setup, _name, _Stub(getattr(setup, _name)))
+    install_dir = tmp_path / "opt/nft-firewall"
+    lib_dir = tmp_path / "var/lib/nft-firewall"
+    log_dir = tmp_path / "var/log/nft-firewall"
+    etc_dir = tmp_path / "etc/nft-firewall"
+    monkeypatch.setattr(setup, "INSTALL_DIR", install_dir)
+    monkeypatch.setattr(setup, "LIB_DIR", lib_dir)
+    monkeypatch.setattr(setup, "LOG_DIR", log_dir)
+    monkeypatch.setattr(setup, "ETC_DIR", etc_dir)
+    monkeypatch.setattr(setup, "LOCK_DIR", tmp_path / "var/lib/nft-firewall-locks")
+    monkeypatch.setattr(setup, "FIREWALL_DIRS", (install_dir, lib_dir, log_dir, etc_dir))
+    monkeypatch.setattr(setup, "_set_authoritative_fd_owner", lambda _fd: None)
 
     setup.step3_scaffold_dirs()
 
@@ -1032,8 +1126,8 @@ def test_step7_skips_start_when_wireguard_interface_already_exists(monkeypatch, 
     assert ["systemctl", "restart", "wg-quick@wg-test"] not in calls
 
 
-def test_state_dirs_remain_fw_admin_owned(monkeypatch):
-    """Runtime state/log dirs must stay fw-admin-owned so daemons can write."""
+def test_state_dirs_are_root_owned_shared_sticky_namespaces(monkeypatch, tmp_path):
+    """Services may create own files but cannot replace another owner's state."""
     import setup
 
     chown_calls = []
@@ -1043,28 +1137,29 @@ def test_state_dirs_remain_fw_admin_owned(monkeypatch):
     monkeypatch.setattr(setup, "_warn", lambda *a, **kw: None)
     monkeypatch.setattr(setup, "_header", lambda *a, **kw: None)
 
-    class _Stub:
-        def __init__(self, p): self._p = p
-        def __str__(self): return str(self._p)
-        def mkdir(self, *a, **kw): pass
-        def chmod(self, *a, **kw): pass
-    monkeypatch.setattr(setup, "FIREWALL_DIRS", tuple(_Stub(p) for p in setup.FIREWALL_DIRS))
-    monkeypatch.setattr(setup, "COSMOS_COMPOSE_DIR", _Stub(setup.COSMOS_COMPOSE_DIR))
-    # step3 also chmods the runtime dirs directly — never touch the real host.
-    for _name in ("LIB_DIR", "LOG_DIR", "ETC_DIR"):
-        monkeypatch.setattr(setup, _name, _Stub(getattr(setup, _name)))
+    install_dir = tmp_path / "opt/nft-firewall"
+    lib_dir = tmp_path / "var/lib/nft-firewall"
+    log_dir = tmp_path / "var/log/nft-firewall"
+    etc_dir = tmp_path / "etc/nft-firewall"
+    monkeypatch.setattr(setup, "INSTALL_DIR", install_dir)
+    monkeypatch.setattr(setup, "LIB_DIR", lib_dir)
+    monkeypatch.setattr(setup, "LOG_DIR", log_dir)
+    monkeypatch.setattr(setup, "ETC_DIR", etc_dir)
+    monkeypatch.setattr(setup, "LOCK_DIR", tmp_path / "var/lib/nft-firewall-locks")
+    monkeypatch.setattr(setup, "FIREWALL_DIRS", (install_dir, lib_dir, log_dir, etc_dir))
+    monkeypatch.setattr(setup, "_set_authoritative_fd_owner", lambda _fd: None)
 
     setup.step3_scaffold_dirs()
 
-    fw_admin = setup.SYSTEM_USER
     for state_dir in (setup.LIB_DIR, setup.LOG_DIR):
         path_str = str(state_dir)
         matching = [c for c in chown_calls if c[0] == "chown" and c[-1] == path_str]
         assert matching, f"no chown call for {state_dir}; calls={chown_calls}"
         owners = [(c[2] if c[1] == "-R" else c[1]) for c in matching]
-        assert any(o.startswith(f"{fw_admin}:") for o in owners), (
-            f"{state_dir} must remain fw-admin-owned; got {owners!r}"
+        assert "root:fw-admin" in owners, (
+            f"{state_dir} must be root-owned with shared group; got {owners!r}"
         )
+        assert state_dir.stat().st_mode & 0o1777 == 0o1770
 
 
 def test_copytree_replace_skips_self_copy(monkeypatch, tmp_path):
@@ -1139,3 +1234,23 @@ def test_staged_config_kept_when_nothing_installed(monkeypatch, tmp_path):
     setup._remove_staged_config()
 
     assert staged.exists()
+
+
+def test_config_install_preserves_private_live_ini_when_checkout_has_only_example(
+    tmp_path
+):
+    import setup
+
+    source = tmp_path / "source-config"
+    installed = tmp_path / "installed-config"
+    source.mkdir()
+    installed.mkdir()
+    (source / "firewall.ini.example").write_text("example\n")
+    private = installed / "firewall.ini"
+    private.write_text("[secret]\ntoken = keep-me\n")
+    private.chmod(0o640)
+
+    setup._install_config_tree(source, installed)
+
+    assert private.read_text() == "[secret]\ntoken = keep-me\n"
+    assert private.stat().st_mode & 0o777 == 0o640

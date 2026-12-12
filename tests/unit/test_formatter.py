@@ -86,3 +86,13 @@ def test_firewall_open_ports_report_vpn_and_lan_scopes(tmp_path):
     assert (7359, "udp", "LAN", "Jellyfin discovery") in ports
     assert (64279, "tcp", "VPN", "Torrent") in ports
     assert (64279, "udp", "VPN", "Torrent") in ports
+
+
+def test_port_status_icon():
+    from utils.formatter import _port_status_icon
+
+    listening = {(80, "tcp"), (53, "udp")}
+    assert _port_status_icon(listening, 80, "tcp") == "🟢"
+    assert _port_status_icon(listening, 80, "udp") == "🔴"
+    assert _port_status_icon(listening, "32400", "tcp") == "🔴"
+    assert _port_status_icon(None, 80, "tcp") == "⚪"

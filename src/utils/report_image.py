@@ -14,6 +14,7 @@ _MARKUP_RE = re.compile(r"[*_`]")
 _PORT_RE = re.compile(r"`?([^`\s]+/(?:tcp|udp))`?\s+(.+)")
 _BAD_MARK_RE = re.compile(r"🔴|⚠|❌|\b(?:MISSING|ERROR|DOWN|FAILED)\b")
 _BAD_DOT = "#ff453a"
+_ONLINE_DOT = "#34c759"
 _SCOPES = {"vpn": "VPN", "lan": "LAN", "public": "public"}
 # (chip fill, chip/scope text) per port scope
 _SCOPE_COLORS = {
@@ -77,6 +78,7 @@ class _Report:
     reason: str
     sections: dict[str, list[str]]
     bad_items: frozenset[str] = frozenset()
+    good_items: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -84,6 +86,7 @@ class _PortRow:
     port: str
     scope: str
     service: str
+    online: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -120,6 +123,7 @@ def _parse_report(report: str) -> _Report:
     current = ""
     sections: dict[str, list[str]] = {}
     bad_items: set[str] = set()
+    good_items: set[str] = set()
 
     for raw_line in report.splitlines():
         line = _clean(raw_line)
@@ -139,6 +143,8 @@ def _parse_report(report: str) -> _Report:
                 sections.setdefault(current, []).append(line)
                 if _BAD_MARK_RE.search(raw_line):
                     bad_items.add(line)
+                elif "🟢" in raw_line:
+                    good_items.add(line)
         elif status == "DEGRADED" and not reason:
             reason = line
 
@@ -149,6 +155,7 @@ def _parse_report(report: str) -> _Report:
         reason=reason,
         sections=sections,
         bad_items=frozenset(bad_items),
+        good_items=frozenset(good_items),
     )
 
 
@@ -190,7 +197,13 @@ def _port_rows(parsed: _Report) -> list[_PortRow]:
         else:
             scope, service = "Unknown", detail.strip()
         service = re.sub(r"\s+from\s+(?:LAN|VPN)\b", "", service, flags=re.IGNORECASE)
-        rows.append(_PortRow(port=port, scope=scope, service=service))
+        if item in parsed.bad_items:
+            online = False
+        elif item in parsed.good_items:
+            online = True
+        else:
+            online = None
+        rows.append(_PortRow(port=port, scope=scope, service=service, online=online))
     return rows
 
 
@@ -426,7 +439,13 @@ def _draw_docker_panel(
         draw.text((table_x + 32, row_y + 12), row.port, font=small_font, fill=chip_text)
         service_fill = palette["muted"] if row.service == "—" else palette["text"]
         draw.text((table_x + 205, row_y + 10), row.service[:34], font=body_font, fill=service_fill)
-        scope_color = chip_text
+        # Scope dot/text signal whether something is listening on the port.
+        if row.online is True:
+            scope_color = _ONLINE_DOT
+        elif row.online is False:
+            scope_color = _BAD_DOT
+        else:
+            scope_color = chip_text
         draw.ellipse((table_x + table_w - 146, row_y + 13, table_x + table_w - 118, row_y + 41), fill=scope_color)
         draw.text((table_x + table_w - 108, row_y + 10), row.scope, font=body_font, fill=scope_color)
         row_y += row_h

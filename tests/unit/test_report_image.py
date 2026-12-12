@@ -121,3 +121,20 @@ def test_bad_items_are_tracked_for_red_dots():
     daemons = parsed.sections["Daemons"]
     assert [item in parsed.bad_items for item in security] == [True, False]
     assert [item in parsed.bad_items for item in daemons] == [True, False]
+
+
+def test_port_rows_carry_online_status():
+    parsed = report_image._parse_report("\n".join([
+        "🐳 *Docker*",
+        "  🛰️ `80/tcp`  🟢 VPN — HTTP",
+        "  🛰️ `32400/tcp`  🔴 VPN — Plex",
+        "  🛰️ `9000/tcp`  VPN — Legacy",
+    ]))
+
+    rows = report_image._port_rows(parsed)
+
+    assert [(r.port, r.scope, r.service, r.online) for r in rows] == [
+        ("80/tcp", "VPN", "HTTP", True),
+        ("32400/tcp", "VPN", "Plex", False),
+        ("9000/tcp", "VPN", "Legacy", None),
+    ]

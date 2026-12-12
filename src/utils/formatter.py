@@ -248,6 +248,40 @@ def _firewall_open_ports(cfg_path: Optional[str] = None) -> List[Tuple[int, str,
     return result
 
 
+def _listening_ports() -> Optional[set]:
+    """Return ``{(port, proto)}`` for every listening TCP/UDP socket.
+
+    Uses ``ss`` (no root needed for listening sockets).  Returns ``None`` when
+    ``ss`` is unavailable so callers can show "unknown" instead of "offline".
+    """
+    found: set = set()
+    for proto, flag in (("tcp", "-Hltn"), ("udp", "-Hlun")):
+        try:
+            r = subprocess.run(["ss", flag], capture_output=True, text=True, timeout=5)
+        except Exception:
+            return None
+        if r.returncode != 0:
+            return None
+        for line in r.stdout.splitlines():
+            cols = line.split()
+            if len(cols) >= 4:
+                port = cols[3].rsplit(":", 1)[-1]
+                if port.isdigit():
+                    found.add((int(port), proto))
+    return found
+
+
+def _port_status_icon(listening: Optional[set], port, proto: str) -> str:
+    """🟢 when something listens on the port, 🔴 when not, ⚪ when unknown."""
+    if listening is None:
+        return "⚪"
+    try:
+        key = (int(port), proto)
+    except (TypeError, ValueError):
+        return "⚪"
+    return "🟢" if key in listening else "🔴"
+
+
 def _exposed_port_lines(cfg_path: Optional[str] = None) -> List[str]:
     """Return one line per exposed port, with scope-aware icons.
 
@@ -256,6 +290,7 @@ def _exposed_port_lines(cfg_path: Optional[str] = None) -> List[str]:
     """
     lines: List[str] = []
     seen: set = set()
+    listening = _listening_ports()
 
     # Firewall.ini ports
     for port, proto, scope, label in _firewall_open_ports(cfg_path):
@@ -264,7 +299,8 @@ def _exposed_port_lines(cfg_path: Optional[str] = None) -> List[str]:
             seen.add(key)
             icon = "🏠" if scope == "LAN" else "🛰️"
             suffix = f" — {label}" if label else ""
-            lines.append(f"{icon} `{port}/{proto}`  {scope}{suffix}")
+            status = _port_status_icon(listening, port, proto)
+            lines.append(f"{icon} `{port}/{proto}`  {status} {scope}{suffix}")
 
     # Docker registry ports
     try:
@@ -281,7 +317,8 @@ def _exposed_port_lines(cfg_path: Optional[str] = None) -> List[str]:
             lan = src not in ("any", "", None)
             icon  = "🏠" if lan else "🌍"
             label = "LAN" if lan else "public"
-            lines.append(f"{icon} `{e['host_port']}/{e['proto']}`  {label}")
+            status = _port_status_icon(listening, e["host_port"], e["proto"])
+            lines.append(f"{icon} `{e['host_port']}/{e['proto']}`  {status} {label}")
     except Exception:
         pass
 

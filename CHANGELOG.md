@@ -14,6 +14,26 @@
   `/etc/nftables.conf` after successful apply; a mismatch degrades health and
   prevents auto-repair from loading a drifted persisted ruleset.
 
+- The installer no longer leaves personal settings in the source checkout.
+  Re-installs stage the live `/opt/nft-firewall/config/firewall.ini`, and the
+  staged `config/firewall.ini` (Keybase team/user, LAN, VPN endpoint) is
+  deleted after a successful install, so it only lives in `/opt`.
+- Test fixtures and comments now use documentation addresses
+  (`192.0.2.0/24`, `198.51.100.10`) and generic names instead of real
+  host values.
+
+### Changed
+
+- The status report now runs weekly: `nft-daily-report.timer` fires every
+  Friday at 08:00 instead of every morning. Keybase titles and the image
+  header say "Weekly" when the report carries the weekly auto-block section.
+- Exposed ports in the status report show a live status icon (🟢 listening,
+  🔴 nothing listening, ⚪ unknown), checked with `ss`. The icon comes first
+  on each line so it lines up in Keybase, and ports are listed online first,
+  then offline, then unknown.
+- Default port labels: VPN `32400` is labelled "Plex", and the configured
+  `ssh_port` is labelled "SSH" when it is opened in `extra_ports`.
+
 ### Fixed
 
 - Changed the curl entrypoint to clone the public Git repository and run
@@ -38,6 +58,22 @@
 - Optional Cosmos integration now simulates the generated nftables ruleset
   before any automatic apply. If required runtime interfaces such as `wg0` are
   missing, it reports the validation failure and skips automatic apply.
+
+- Fixed Keybase messages arriving as one long line. The
+  `nft-keybase-notify` wrapper used `sudo -iu`, whose login shell turns every
+  newline into a line continuation; it now uses `sudo -u` with an explicit
+  HOME/XDG/DBUS environment.
+- Report image fixes: unlabelled ports show their real scope instead of
+  "Unknown" (and no longer show the scope as the service name), each scope
+  has its own colour, the scope dot is green/red for online/offline with the
+  text in the normal colour, the weekly auto-block counts get their own
+  panel, failing items (MISSING/ERROR/🔴) get red dots, a long DEGRADED
+  reason stays inside the header, and empty space at the bottom is trimmed.
+- The installer's VPN hostname resolution (step 7) now writes the resolved IP
+  to the installed config; it used to update the checkout copy after it had
+  already been installed.
+- Port Manager prompt shows `[0-6]` when no torrent port is configured
+  instead of always `[0-7]`.
 
 ### Added
 
@@ -90,11 +126,17 @@
   standalone service install, DNS preservation, no Cosmos iptables mutation,
   safe skip when `wg0` is missing, and successful ruleset apply with a dummy
   `wg0` interface.
+- Isolated the doctor tests from the host's real file ownership (the
+  privilege-boundary check is stubbed) and the setup step 3 tests from the
+  real `/var/lib`, `/var/log` and `/etc` runtime dirs.
+- Added tests for port online/offline status and ordering, report image
+  scope parsing, weekly/daily title, red status dots, installer config
+  staging and cleanup, and the Keybase wrapper not using `sudo -i`.
 
 ### Operational Notes
 
 - Public export excludes live config, runtime state, generated rulesets,
   backup artifacts, logs, and host-local history.
 - Current local `make check`: passing.
-- Current unit collection: `251` tests.
+- Current unit collection: `289` tests.
 - Core coverage target remains 80% for `src/core`.

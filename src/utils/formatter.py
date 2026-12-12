@@ -322,6 +322,9 @@ def _exposed_port_lines(cfg_path: Optional[str] = None) -> List[str]:
     except Exception:
         pass
 
+    # Online (🟢) first, then offline (🔴), unknown last; stable within each group.
+    order = {"🟢": 0, "🔴": 1}
+    lines.sort(key=lambda line: next((rank for icon, rank in order.items() if icon in line), 2))
     return lines if lines else ["none"]
 
 

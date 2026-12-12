@@ -138,3 +138,18 @@ def test_port_rows_carry_online_status():
         ("32400/tcp", "VPN", "Plex", False),
         ("9000/tcp", "VPN", "Legacy", None),
     ]
+
+
+def test_port_rows_sorted_online_offline_unknown():
+    parsed = report_image._parse_report("\n".join([
+        "🐳 *Docker*",
+        "  🛰️ `1/tcp`  VPN — Unknown A",
+        "  🛰️ `2/tcp`  🔴 VPN — Down A",
+        "  🛰️ `3/tcp`  🟢 VPN — Up A",
+        "  🛰️ `4/tcp`  🔴 VPN — Down B",
+        "  🛰️ `5/tcp`  🟢 VPN — Up B",
+    ]))
+
+    assert [r.port for r in report_image._port_rows(parsed)] == [
+        "3/tcp", "5/tcp", "2/tcp", "4/tcp", "1/tcp",
+    ]

@@ -15,6 +15,7 @@ _PORT_RE = re.compile(r"`?([^`\s]+/(?:tcp|udp))`?\s+(.+)")
 _BAD_MARK_RE = re.compile(r"🔴|⚠|❌|\b(?:MISSING|ERROR|DOWN|FAILED)\b")
 _BAD_DOT = "#ff453a"
 _ONLINE_DOT = "#34c759"
+_STATUS_ORDER = {True: 0, False: 1, None: 2}
 _SCOPES = {"vpn": "VPN", "lan": "LAN", "public": "public"}
 # (chip fill, chip/scope text) per port scope
 _SCOPE_COLORS = {
@@ -204,6 +205,8 @@ def _port_rows(parsed: _Report) -> list[_PortRow]:
         else:
             online = None
         rows.append(_PortRow(port=port, scope=scope, service=service, online=online))
+    # Online first, then offline, unknown last (stable: keeps config order within each group).
+    rows.sort(key=lambda r: _STATUS_ORDER[r.online])
     return rows
 
 

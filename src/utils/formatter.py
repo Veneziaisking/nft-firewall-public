@@ -300,7 +300,7 @@ def _exposed_port_lines(cfg_path: Optional[str] = None) -> List[str]:
             icon = "🏠" if scope == "LAN" else "🛰️"
             suffix = f" — {label}" if label else ""
             status = _port_status_icon(listening, port, proto)
-            lines.append(f"{icon} `{port}/{proto}`  {status} {scope}{suffix}")
+            lines.append(f"{status} {icon} `{port}/{proto}`  {scope}{suffix}")
 
     # Docker registry ports
     try:
@@ -318,7 +318,7 @@ def _exposed_port_lines(cfg_path: Optional[str] = None) -> List[str]:
             icon  = "🏠" if lan else "🌍"
             label = "LAN" if lan else "public"
             status = _port_status_icon(listening, e["host_port"], e["proto"])
-            lines.append(f"{icon} `{e['host_port']}/{e['proto']}`  {status} {label}")
+            lines.append(f"{status} {icon} `{e['host_port']}/{e['proto']}`  {label}")
     except Exception:
         pass
 

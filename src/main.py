@@ -1572,7 +1572,7 @@ def _cmd_firewall_report(args: argparse.Namespace) -> None:
     print(report)
 
     ok = notify(
-        title    = "Good Morning — NFT Firewall Daily Report",
+        title    = "Good Morning — NFT Firewall Weekly Report",
         body     = report,
         tags     = "shield",
         priority = "default",
@@ -1592,7 +1592,7 @@ def _cmd_firewall_report(args: argparse.Namespace) -> None:
         print(f"[report] Image rendered: {image_path}")
         uploaded = upload_file(
             image_path,
-            title="NFT Firewall Daily Report",
+            title="NFT Firewall Weekly Report",
             tags="shield",
             priority="default",
         )
@@ -1897,7 +1897,7 @@ def _menu_port_manager() -> None:
         print("  \033[34m0.\033[0m  Back")
         print()
 
-        choice = _prompt_tty("  Select an option [0-7]: ")
+        choice = _prompt_tty(f"  Select an option [0-{7 if torrent_port else 6}]: ")
         if choice in {"0", "q", "exit"}:
             return
         if choice == "7" and torrent_port:

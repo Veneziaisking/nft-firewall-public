@@ -83,3 +83,41 @@ def test_system_stats_use_clean_disk_label():
     assert stats.disk_percent == 6
     assert stats.disk_label == "Root used"
     assert stats.disk_ratio == pytest.approx(0.06)
+
+
+def test_port_rows_treat_bare_scope_as_scope():
+    parsed = report_image._parse_report("\n".join([
+        "🐳 *Docker*",
+        "  🛰️ `56543/tcp`  VPN",
+        "  🌍 `8080/tcp`  public",
+    ]))
+
+    rows = report_image._port_rows(parsed)
+
+    assert (rows[0].scope, rows[0].service) == ("VPN", "—")
+    assert (rows[1].scope, rows[1].service) == ("public", "—")
+
+
+def test_brief_title_and_weekly_items():
+    daily = report_image._parse_report(_sample_report())
+    weekly = report_image._parse_report(_sample_report() + "\n\n📊 *Weekly Auto-Blocks*\n    ➡️  This week: *3*  Last week: 1")
+
+    assert report_image._brief_title(daily) == "Daily Security Brief"
+    assert report_image._brief_title(weekly) == "Weekly Security Brief"
+    assert report_image._weekly_items(weekly) == ["This week: 3 · Last week: 1"]
+
+
+def test_bad_items_are_tracked_for_red_dots():
+    parsed = report_image._parse_report("\n".join([
+        "🔒 *Security*",
+        "• Killswitch: 🔴 MISSING",
+        "• NFT rules: 🟢 Intact",
+        "⚙️ *Daemons*",
+        "• 🔴 Listener",
+        "• 🟢 Watchdog",
+    ]))
+
+    security = parsed.sections["Security"]
+    daemons = parsed.sections["Daemons"]
+    assert [item in parsed.bad_items for item in security] == [True, False]
+    assert [item in parsed.bad_items for item in daemons] == [True, False]

@@ -150,7 +150,7 @@ if [[ ! -x "$sudo_bin" ]]; then
   sudo_bin="$(command -v sudo || true)"
 fi
 if [[ -n "$sudo_bin" ]]; then
-  exec "$sudo_bin" -iu "$kb_user" -- /usr/bin/env XDG_RUNTIME_DIR="$kb_home/.config" /usr/bin/keybase "$@"
+  exec "$sudo_bin" -u "$kb_user" -- /usr/bin/env HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME" SHELL="$SHELL" XDG_RUNTIME_DIR="$kb_home/.config" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" PATH="$PATH" /usr/bin/keybase "$@"
 fi
 
 runuser_bin="/usr/sbin/runuser"

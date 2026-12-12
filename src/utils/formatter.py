@@ -31,6 +31,7 @@ _PORT_LABEL_PREFIX = {
 _DEFAULT_PORT_LABELS = {
     ("extra_ports", 80): "HTTP / reverse proxy",
     ("extra_ports", 443): "HTTPS / reverse proxy",
+    ("extra_ports", 32400): "Plex",
     ("lan_allow_ports", 80): "HTTP from LAN",
     ("lan_allow_ports", 443): "HTTPS from LAN",
     ("lan_allow_ports", 58473): "SSH from LAN",
@@ -229,8 +230,12 @@ def _firewall_open_ports(cfg_path: Optional[str] = None) -> List[Tuple[int, str,
         if exists:
             cfg = _cp.ConfigParser()
             cfg.read(str(ini))
+            ssh_port = cfg.get("network", "ssh_port", fallback="").strip()
             for port in _parse_ports(cfg.get("network", "extra_ports", fallback="")):
-                result.append((port, "tcp", "VPN", _port_label(cfg, "extra_ports", port)))
+                label = _port_label(cfg, "extra_ports", port)
+                if not label and str(port) == ssh_port:
+                    label = "SSH"
+                result.append((port, "tcp", "VPN", label))
             for port in _parse_ports(cfg.get("network", "lan_allow_ports", fallback="")):
                 result.append((port, "tcp", "LAN", _port_label(cfg, "lan_allow_ports", port)))
             for port in _parse_ports(cfg.get("network", "lan_allow_udp_ports", fallback="")):

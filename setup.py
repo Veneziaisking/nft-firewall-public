@@ -897,10 +897,14 @@ def _read_keybase_user() -> str:
 def _install_keybase_wrapper(kb_user: str) -> None:
     """Write /usr/local/bin/nft-keybase-notify — the sudoers-safe Keybase wrapper.
 
-    The wrapper is executed as root via a pinned sudoers rule, then opens the
-    configured user's login context with sudo -iu. That matches the manual
-    Keybase command operators already use (sudo -iu <user> keybase whoami) and
-    avoids split sessions where the service appears logged out from automation.
+    The wrapper is executed as root via a pinned sudoers rule, then switches to
+    the configured user with ``sudo -u`` and an explicit HOME/XDG/DBUS
+    environment, so it talks to the same Keybase session as
+    ``sudo -iu <user> keybase whoami`` and avoids split sessions.
+
+    ``sudo -i`` must NOT be used here: it re-quotes arguments for a login shell
+    and turns every newline into a backslash-newline line continuation, which
+    collapses multi-line chat messages into one long line.
     """
     wrapper = KEYBASE_WRAPPER
 
@@ -966,7 +970,7 @@ def _install_keybase_wrapper(kb_user: str) -> None:
         '  sudo_bin="$(command -v sudo || true)"\n'
         'fi\n'
         'if [[ -n "$sudo_bin" ]]; then\n'
-        '  exec "$sudo_bin" -iu "$kb_user" -- /usr/bin/env XDG_RUNTIME_DIR="$kb_home/.config" /usr/bin/keybase "$@"\n'
+        '  exec "$sudo_bin" -u "$kb_user" -- /usr/bin/env HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME" SHELL="$SHELL" XDG_RUNTIME_DIR="$kb_home/.config" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" PATH="$PATH" /usr/bin/keybase "$@"\n'
         'fi\n'
         'runuser_bin="/usr/sbin/runuser"\n'
         'if [[ ! -x "$runuser_bin" ]]; then\n'

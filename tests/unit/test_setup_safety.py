@@ -75,8 +75,12 @@ def test_keybase_wrapper_sets_login_like_environment():
     assert 'XDG_RUNTIME_DIR="$kb_home/.config"' in text
     assert 'XDG_RUNTIME_DIR="/run/user/$kb_uid"' not in text
     assert 'DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$kb_uid/bus"' in text
-    assert ('exec "$sudo_bin" -iu "$kb_user" -- /usr/bin/env '
-            'XDG_RUNTIME_DIR="$kb_home/.config" /usr/bin/keybase "$@"') in text
+    assert ('exec "$sudo_bin" -u "$kb_user" -- /usr/bin/env HOME="$HOME" USER="$USER" '
+            'LOGNAME="$LOGNAME" SHELL="$SHELL" XDG_RUNTIME_DIR="$kb_home/.config" '
+            'DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" PATH="$PATH" '
+            '/usr/bin/keybase "$@"') in text
+    # sudo -i collapses newlines in message arguments (see setup.py docstring)
+    assert '"$sudo_bin" -iu' not in text
     assert 'exec "$runuser_bin" -u "$kb_user" -- env' in text
     assert '/usr/bin/keybase "$@"' in text
     assert 'runuser -l "$kb_user"' not in text
@@ -97,8 +101,12 @@ def test_keybase_one_off_repair_uses_generic_runtime_wrapper():
     assert 'XDG_RUNTIME_DIR="$kb_home/.config"' in text
     assert 'XDG_RUNTIME_DIR="/run/user/$kb_uid"' not in text
     assert 'DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$kb_uid/bus"' in text
-    assert ('exec "$sudo_bin" -iu "$kb_user" -- /usr/bin/env '
-            'XDG_RUNTIME_DIR="$kb_home/.config" /usr/bin/keybase "$@"') in text
+    assert ('exec "$sudo_bin" -u "$kb_user" -- /usr/bin/env HOME="$HOME" USER="$USER" '
+            'LOGNAME="$LOGNAME" SHELL="$SHELL" XDG_RUNTIME_DIR="$kb_home/.config" '
+            'DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" PATH="$PATH" '
+            '/usr/bin/keybase "$@"') in text
+    # sudo -i collapses newlines in message arguments (see setup.py docstring)
+    assert '"$sudo_bin" -iu' not in text
     assert 'exec "$runuser_bin" -u "$kb_user" -- env' in text
     assert '/usr/bin/keybase "$@"' in text
     assert 'runuser -l "$kb_user"' not in text

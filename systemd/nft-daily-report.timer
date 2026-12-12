@@ -1,9 +1,9 @@
 [Unit]
-Description=NFT Firewall Daily Status Report — 08:00 every morning
+Description=NFT Firewall Weekly Status Report — every Friday at 08:00
 Requires=nft-daily-report.service
 
 [Timer]
-OnCalendar=*-*-* 08:00:00
+OnCalendar=Fri *-*-* 08:00:00
 AccuracySec=1min
 Persistent=true
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=NFT Firewall Daily Status Report — sends Good Morning report to Keybase
+Description=NFT Firewall Weekly Status Report — sends Friday report to Keybase
 After=network-online.target
 
 [Service]

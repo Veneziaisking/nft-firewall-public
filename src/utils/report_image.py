@@ -1,4 +1,4 @@
-"""PNG renderer for the Keybase daily firewall report."""
+"""PNG renderer for the Keybase firewall status report."""
 
 from __future__ import annotations
 
@@ -12,6 +12,16 @@ _FONT_REGULAR = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
 _FONT_BOLD = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
 _MARKUP_RE = re.compile(r"[*_`]")
 _PORT_RE = re.compile(r"`?([^`\s]+/(?:tcp|udp))`?\s+(.+)")
+_BAD_MARK_RE = re.compile(r"🔴|⚠|❌|\b(?:MISSING|ERROR|DOWN|FAILED)\b")
+_BAD_DOT = "#ff453a"
+_SCOPES = {"vpn": "VPN", "lan": "LAN", "public": "public"}
+# (chip fill, chip/scope text) per port scope
+_SCOPE_COLORS = {
+    "VPN": ("#133d5e", "#7cc7ff"),
+    "LAN": ("#14402c", "#72e6a3"),
+    "public": ("#4a141b", "#ff8a98"),
+}
+_UNKNOWN_SCOPE_COLORS = ("#533b1e", "#ffbd66")
 
 _PALETTES = {
     "dark": {
@@ -66,6 +76,7 @@ class _Report:
     status: str
     reason: str
     sections: dict[str, list[str]]
+    bad_items: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -108,6 +119,7 @@ def _parse_report(report: str) -> _Report:
     reason = ""
     current = ""
     sections: dict[str, list[str]] = {}
+    bad_items: set[str] = set()
 
     for raw_line in report.splitlines():
         line = _clean(raw_line)
@@ -125,6 +137,8 @@ def _parse_report(report: str) -> _Report:
         elif line.startswith("•") or raw_line.startswith("  "):
             if current:
                 sections.setdefault(current, []).append(line)
+                if _BAD_MARK_RE.search(raw_line):
+                    bad_items.add(line)
         elif status == "DEGRADED" and not reason:
             reason = line
 
@@ -134,6 +148,7 @@ def _parse_report(report: str) -> _Report:
         status=status,
         reason=reason,
         sections=sections,
+        bad_items=frozenset(bad_items),
     )
 
 
@@ -169,11 +184,27 @@ def _port_rows(parsed: _Report) -> list[_PortRow]:
         port, detail = match.groups()
         if "—" in detail:
             scope, service = [part.strip() for part in detail.split("—", 1)]
+        elif detail.strip().lower() in _SCOPES:
+            # Unlabelled port: the formatter only printed its scope.
+            scope, service = _SCOPES[detail.strip().lower()], "—"
         else:
             scope, service = "Unknown", detail.strip()
         service = re.sub(r"\s+from\s+(?:LAN|VPN)\b", "", service, flags=re.IGNORECASE)
         rows.append(_PortRow(port=port, scope=scope, service=service))
     return rows
+
+
+def _brief_title(parsed: _Report) -> str:
+    """Header title: weekly when the report carries the weekly section."""
+    return "Weekly Security Brief" if "Weekly Auto-Blocks" in parsed.sections else "Daily Security Brief"
+
+
+def _weekly_items(parsed: _Report) -> list[str]:
+    """Return the weekly auto-block counts as one compact line."""
+    parts: list[str] = []
+    for item in parsed.sections.get("Weekly Auto-Blocks", []):
+        parts.extend(p.strip() for p in re.split(r"\s{2,}", item.removeprefix("•")) if p.strip())
+    return [" · ".join(parts)] if parts else []
 
 
 def _system_stats(parsed: _Report) -> _SystemStats:
@@ -390,12 +421,12 @@ def _draw_docker_panel(
     for index, row in enumerate(rows[:9]):
         fill = palette["table_row_a"] if index % 2 == 0 else palette["table_row_b"]
         draw.rounded_rectangle((table_x, row_y, table_x + table_w, row_y + row_h), radius=8, fill=fill)
-        chip_color = "#133d5e" if row.scope == "VPN" else "#533b1e"
-        chip_text = "#7cc7ff" if row.scope == "VPN" else "#ffbd66"
+        chip_color, chip_text = _SCOPE_COLORS.get(row.scope, _UNKNOWN_SCOPE_COLORS)
         draw.rounded_rectangle((table_x + 18, row_y + 9, table_x + 146, row_y + 38), radius=9, fill=chip_color)
         draw.text((table_x + 32, row_y + 12), row.port, font=small_font, fill=chip_text)
-        draw.text((table_x + 205, row_y + 10), row.service[:34], font=body_font, fill=palette["text"])
-        scope_color = "#72e6a3" if row.scope == "LAN" else "#8ab4ff"
+        service_fill = palette["muted"] if row.service == "—" else palette["text"]
+        draw.text((table_x + 205, row_y + 10), row.service[:34], font=body_font, fill=service_fill)
+        scope_color = chip_text
         draw.ellipse((table_x + table_w - 146, row_y + 13, table_x + table_w - 118, row_y + 41), fill=scope_color)
         draw.text((table_x + table_w - 108, row_y + 10), row.scope, font=body_font, fill=scope_color)
         row_y += row_h
@@ -427,7 +458,8 @@ def _draw_daemons_system_panel(
     y = y1 + 86
     for item in daemons:
         label = item.removeprefix("•").strip()
-        draw.ellipse((daemon_x, y + 9, daemon_x + 14, y + 23), fill="#72e6a3")
+        dot = _BAD_DOT if item in parsed.bad_items else "#72e6a3"
+        draw.ellipse((daemon_x, y + 9, daemon_x + 14, y + 23), fill=dot)
         draw.text((daemon_x + 28, y), label, font=body_font, fill=palette["text"])
         y += 42
 
@@ -471,7 +503,7 @@ def _section_title(section: str) -> tuple[str, str]:
         "Docker": "#32ade6",
         "Daemons": "#5856d6",
         "System": "#ff9f0a",
-        "Weekly Auto-Blocks": "#ff453a",
+        "Weekly Auto-Blocks": "#ff9f0a",
     }
     return section, colors.get(section, "#007aff")
 
@@ -486,6 +518,7 @@ def _draw_section(
     body_font,
     small_font,
     palette: dict[str, str],
+    bad_items: frozenset[str] = frozenset(),
 ) -> None:
     x1, y1, x2, y2 = box
     title, accent = _section_title(section)
@@ -511,7 +544,8 @@ def _draw_section(
                 max_width=max_width - 145,
             )
         else:
-            draw.ellipse((x1 + 30, y + 8, x1 + 40, y + 18), fill=accent)
+            dot = _BAD_DOT if item in bad_items else accent
+            draw.ellipse((x1 + 30, y + 8, x1 + 40, y + 18), fill=dot)
             y = _draw_text_block(
                 draw,
                 text,
@@ -554,7 +588,7 @@ def render_report_png(report: str, *, output_path: str | Path | None = None, the
     body_font = ImageFont.truetype(str(_FONT_REGULAR), 24)
     small_font = ImageFont.truetype(str(_FONT_BOLD), 19)
 
-    height = 1780
+    height = 1660
 
     image = Image.new("RGB", (width, height), palette["background"])
     draw = ImageDraw.Draw(image)
@@ -565,7 +599,7 @@ def render_report_png(report: str, *, output_path: str | Path | None = None, the
     _draw_shadow_card(draw, header, palette=palette, radius=34, fill=palette["header"])
     draw.rounded_rectangle((margin + 28, 72, margin + 42, 268), radius=7, fill="#0a84ff")
     draw.text((margin + 70, 76), "NFT Firewall", font=subtitle_font, fill="#a7c7ff")
-    draw.text((margin + 70, 112), "Daily Security Brief", font=title_font, fill="#ffffff")
+    draw.text((margin + 70, 112), _brief_title(parsed), font=title_font, fill="#ffffff")
     draw.text((margin + 74, 184), parsed.timestamp or "Current status report", font=subtitle_font, fill="#d0d5dd")
     _draw_header_art(draw, header)
 
@@ -576,14 +610,13 @@ def render_report_png(report: str, *, output_path: str | Path | None = None, the
     draw.rounded_rectangle(pill, radius=24, fill=pill_fill)
     draw.text((pill[0] + 34, pill[1] + 13), parsed.status, font=status_font, fill=pill_text)
     if parsed.reason:
-        _draw_text_block(
-            draw,
-            parsed.reason,
-            (width - margin - 430, 170),
-            font=subtitle_font,
-            fill="#f2f4f7",
-            max_width=380,
-        )
+        reason = parsed.reason
+        max_reason_w = 560
+        if draw.textbbox((0, 0), reason, font=small_font)[2] > max_reason_w:
+            while reason and draw.textbbox((0, 0), reason + "…", font=small_font)[2] > max_reason_w:
+                reason = reason[:-1]
+            reason += "…"
+        draw.text((margin + 74, 230), reason, font=small_font, fill=pill_text)
 
     # Metric cards.
     metric_y = 328
@@ -610,8 +643,9 @@ def render_report_png(report: str, *, output_path: str | Path | None = None, the
     detail_y = metric_y + metric_h * 2 + metric_gap + 42
     right_x = margin + left_w + gap
     left_sections = [
-        ("Network", parsed.sections.get("Network", []), 250),
+        ("Network", parsed.sections.get("Network", []), 165),
         ("Security", parsed.sections.get("Security", []), 300),
+        ("Weekly Auto-Blocks", _weekly_items(parsed), 137),
     ]
     y = detail_y
     for name, items, panel_h in left_sections:
@@ -625,6 +659,7 @@ def render_report_png(report: str, *, output_path: str | Path | None = None, the
                 body_font=body_font,
                 small_font=small_font,
                 palette=palette,
+                bad_items=parsed.bad_items,
             )
             y += panel_h + gap
 
